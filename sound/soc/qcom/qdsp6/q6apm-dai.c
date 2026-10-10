@@ -1317,6 +1317,13 @@ static int q6apm_dai_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (apm) {
+		mutex_lock(&apm->cmd_lock);
+		apm->caihong_calibration_dma_dev = dev;
+		apm->caihong_calibration_sid = pdata->sid;
+		mutex_unlock(&apm->cmd_lock);
+	}
+
 	dev_set_drvdata(dev, pdata);
 
 	return devm_snd_soc_register_component(dev, &q6apm_fe_dai_component, NULL, 0);
