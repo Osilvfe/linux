@@ -4455,6 +4455,9 @@ static int qmp_combo_usb_init(struct phy *phy)
 	if (ret)
 		return ret;
 
+	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY)
+		return 0;
+
 	ret = qmp_combo_usb_power_on(phy);
 	if (ret) {
 		qmp_combo_com_exit(qmp, false);
@@ -4479,6 +4482,9 @@ static int qmp_combo_usb_exit(struct phy *phy)
 		qmp->usb_init_count--;
 		return 0;
 	}
+
+	if (qmp->qmpphy_mode == QMPPHY_MODE_DP_ONLY)
+		return qmp_combo_com_exit(qmp, false);
 
 	ret = qmp_combo_usb_power_off(phy);
 	if (ret)
