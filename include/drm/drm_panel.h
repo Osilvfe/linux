@@ -38,6 +38,7 @@ struct device_node;
 struct drm_bridge;
 struct drm_connector;
 struct drm_device;
+struct drm_display_mode;
 struct drm_panel_follower;
 struct drm_panel;
 struct display_timing;
@@ -121,6 +122,29 @@ struct drm_panel_funcs {
 	 */
 	int (*get_modes)(struct drm_panel *panel,
 			 struct drm_connector *connector);
+
+	/**
+	 * @mode_switch_is_seamless:
+	 *
+	 * Check whether the panel can switch between two modes without being
+	 * disabled or unprepared.
+	 *
+	 * This function is optional.
+	 */
+	bool (*mode_switch_is_seamless)(struct drm_panel *panel,
+					const struct drm_display_mode *old_mode,
+					const struct drm_display_mode *new_mode);
+
+	/**
+	 * @mode_switch:
+	 *
+	 * Program the panel for a seamless switch between two modes.
+	 *
+	 * This function is optional.
+	 */
+	int (*mode_switch)(struct drm_panel *panel,
+			   const struct drm_display_mode *old_mode,
+			   const struct drm_display_mode *new_mode);
 
 	/**
 	 * @get_orientation:
@@ -343,6 +367,12 @@ void drm_panel_enable(struct drm_panel *panel);
 void drm_panel_disable(struct drm_panel *panel);
 
 int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
+bool drm_panel_mode_switch_is_seamless(struct drm_panel *panel,
+				       const struct drm_display_mode *old_mode,
+				       const struct drm_display_mode *new_mode);
+int drm_panel_mode_switch(struct drm_panel *panel,
+			  const struct drm_display_mode *old_mode,
+			  const struct drm_display_mode *new_mode);
 
 #if defined(CONFIG_OF) && IS_ENABLED(CONFIG_DRM_PANEL)
 struct drm_panel *of_drm_find_panel(const struct device_node *np);
@@ -418,6 +448,14 @@ struct drm_bridge *devm_drm_panel_bridge_add_typed(struct device *dev,
 struct drm_bridge *drmm_panel_bridge_add(struct drm_device *drm,
 					 struct drm_panel *panel);
 struct drm_connector *drm_panel_bridge_connector(struct drm_bridge *bridge);
+bool drm_panel_bridge_mode_switch_is_seamless(
+		struct drm_bridge *bridge,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode);
+int drm_panel_bridge_mode_switch(
+		struct drm_bridge *bridge,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode);
 #else
 static inline bool drm_bridge_is_panel(const struct drm_bridge *bridge)
 {
@@ -426,6 +464,22 @@ static inline bool drm_bridge_is_panel(const struct drm_bridge *bridge)
 
 static inline int drm_panel_bridge_set_orientation(struct drm_connector *connector,
 						   struct drm_bridge *bridge)
+{
+	return -EINVAL;
+}
+
+static inline bool drm_panel_bridge_mode_switch_is_seamless(
+		struct drm_bridge *bridge,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode)
+{
+	return false;
+}
+
+static inline int drm_panel_bridge_mode_switch(
+		struct drm_bridge *bridge,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode)
 {
 	return -EINVAL;
 }

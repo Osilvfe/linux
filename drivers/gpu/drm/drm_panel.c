@@ -890,6 +890,59 @@ int drm_panel_get_modes(struct drm_panel *panel,
 }
 EXPORT_SYMBOL(drm_panel_get_modes);
 
+bool drm_panel_mode_switch_is_seamless(struct drm_panel *panel,
+				       const struct drm_display_mode *old_mode,
+				       const struct drm_display_mode *new_mode)
+{
+	if (!panel || !panel->funcs || !panel->funcs->mode_switch_is_seamless)
+		return false;
+
+	return panel->funcs->mode_switch_is_seamless(panel, old_mode, new_mode);
+}
+EXPORT_SYMBOL(drm_panel_mode_switch_is_seamless);
+
+int drm_panel_mode_switch(struct drm_panel *panel,
+			  const struct drm_display_mode *old_mode,
+			  const struct drm_display_mode *new_mode)
+{
+	if (!panel || !panel->funcs || !panel->funcs->mode_switch)
+		return -EINVAL;
+
+	return panel->funcs->mode_switch(panel, old_mode, new_mode);
+}
+EXPORT_SYMBOL(drm_panel_mode_switch);
+
+bool drm_panel_bridge_mode_switch_is_seamless(
+		struct drm_bridge *bridge,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode)
+{
+	struct drm_panel *panel;
+
+	if (!bridge || !drm_bridge_is_panel(bridge))
+		return false;
+
+	panel = drm_bridge_to_panel(bridge);
+
+	return drm_panel_mode_switch_is_seamless(panel, old_mode, new_mode);
+}
+EXPORT_SYMBOL(drm_panel_bridge_mode_switch_is_seamless);
+
+int drm_panel_bridge_mode_switch(struct drm_bridge *bridge,
+				 const struct drm_display_mode *old_mode,
+				 const struct drm_display_mode *new_mode)
+{
+	struct drm_panel *panel;
+
+	if (!bridge || !drm_bridge_is_panel(bridge))
+		return -EINVAL;
+
+	panel = drm_bridge_to_panel(bridge);
+
+	return drm_panel_mode_switch(panel, old_mode, new_mode);
+}
+EXPORT_SYMBOL(drm_panel_bridge_mode_switch);
+
 /**
  * drm_panel_get - Acquire a panel reference
  * @panel: DRM panel
