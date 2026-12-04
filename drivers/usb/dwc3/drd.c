@@ -451,6 +451,7 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 				    enum usb_role role)
 {
 	struct dwc3 *dwc = usb_role_switch_get_drvdata(sw);
+	unsigned long flags;
 	u32 mode;
 
 	switch (role) {
@@ -468,6 +469,10 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 		break;
 	}
 
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc->usb_role = role;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
 	dwc3_pre_set_role(dwc, role);
 	dwc3_set_mode(dwc, mode);
 	return 0;
@@ -480,6 +485,11 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 	enum usb_role role;
 
 	spin_lock_irqsave(&dwc->lock, flags);
+	if (dwc->usb_role == USB_ROLE_NONE) {
+		role = USB_ROLE_NONE;
+		goto out;
+	}
+
 	switch (dwc->current_dr_role) {
 	case DWC3_GCTL_PRTCAP_HOST:
 		role = USB_ROLE_HOST;
@@ -497,6 +507,8 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 			role = USB_ROLE_DEVICE;
 		break;
 	}
+
+out:
 	spin_unlock_irqrestore(&dwc->lock, flags);
 	return role;
 }
@@ -508,8 +520,11 @@ static int dwc3_setup_role_switch(struct dwc3 *dwc)
 
 	dwc->role_switch_default_mode = usb_get_role_switch_default_mode(dwc->dev);
 	if (dwc->role_switch_default_mode == USB_DR_MODE_HOST) {
+		dwc->usb_role = USB_ROLE_HOST;
 		mode = DWC3_GCTL_PRTCAP_HOST;
 	} else {
+		dwc->usb_role = dwc->role_switch_default_mode == USB_DR_MODE_PERIPHERAL ?
+				USB_ROLE_DEVICE : USB_ROLE_NONE;
 		dwc->role_switch_default_mode = USB_DR_MODE_PERIPHERAL;
 		mode = DWC3_GCTL_PRTCAP_DEVICE;
 	}

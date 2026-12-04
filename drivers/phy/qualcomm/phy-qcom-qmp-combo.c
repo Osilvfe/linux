@@ -16,6 +16,7 @@
 #include <linux/of_graph.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
@@ -4151,6 +4152,7 @@ static int qmp_combo_dp_init(struct phy *phy)
 	cfg->dp_aux_init(qmp);
 
 	qmp->dp_init_count++;
+	pm_runtime_get_noresume(qmp->dev);
 
 out_unlock:
 	mutex_unlock(&qmp->phy_mutex);
@@ -4166,6 +4168,7 @@ static int qmp_combo_dp_exit(struct phy *phy)
 	qmp_combo_com_exit(qmp, false);
 
 	qmp->dp_init_count--;
+	pm_runtime_put(qmp->dev);
 
 	mutex_unlock(&qmp->phy_mutex);
 
@@ -4790,6 +4793,14 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 	qmp->orientation = orientation;
 
 	if (qmp->init_count) {
+		int ret;
+
+		ret = pm_runtime_resume_and_get(qmp->dev);
+		if (ret) {
+			mutex_unlock(&qmp->phy_mutex);
+			return ret;
+		}
+
 		if (qmp->usb_init_count)
 			qmp_combo_usb_power_off(qmp->usb_phy);
 		qmp_combo_com_exit(qmp, true);
@@ -4799,6 +4810,8 @@ static int qmp_combo_typec_switch_set(struct typec_switch_dev *sw,
 			qmp_combo_usb_power_on(qmp->usb_phy);
 		if (qmp->dp_init_count)
 			cfg->dp_aux_init(qmp);
+
+		pm_runtime_put(qmp->dev);
 	}
 	mutex_unlock(&qmp->phy_mutex);
 
@@ -4864,6 +4877,12 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 	qmp->qmpphy_mode = new_mode;
 
 	if (qmp->init_count) {
+		int ret;
+
+		ret = pm_runtime_resume_and_get(qmp->dev);
+		if (ret)
+			return ret;
+
 		if (qmp->usb_init_count)
 			qmp_combo_usb_power_off(qmp->usb_phy);
 
@@ -4890,6 +4909,8 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 			if (qmp->dp_init_count)
 				cfg->dp_aux_init(qmp);
 		}
+
+		pm_runtime_put(qmp->dev);
 	}
 
 	return 0;
@@ -5308,11 +5329,6 @@ static int qmp_combo_probe(struct platform_device *pdev)
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		goto err_pm_put;
-	/*
-	 * Prevent runtime pm from being ON by default. Users can enable
-	 * it using power/control in sysfs.
-	 */
-	pm_runtime_forbid(dev);
 
 	ret = qmp_combo_register_clocks(qmp, usb_np, dp_np);
 	if (ret)
