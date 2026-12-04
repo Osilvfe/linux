@@ -704,7 +704,7 @@
 	status = "okay";
 
 	sc8547_secondary: charger@6f {
-		compatible = "southchip,sc8547";
+		compatible = "southchip,sc8547a";
 		reg = <0x6f>;
 		southchip,role = "secondary";
 	};
@@ -1027,6 +1027,19 @@
 	firmware-name = "qcom/sm8650/Oneplus/caihong/vpu33_4v.mbn";
 
 	status = "okay";
+};
+
+/*
+ * Qualcomm QCE is marked BROKEN upstream (races with TrustZone and is slower
+ * than inline ARM64 crypto extensions). Keep crypto/cryptobam disabled so
+ * 1dfa000.crypto does not block sync_state() on mc_virt (DDR) and aggre2_noc.
+ */
+&crypto {
+	status = "disabled";
+};
+
+&cryptobam {
+	status = "disabled";
 };
 
 &gpu {
