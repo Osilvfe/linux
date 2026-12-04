@@ -6961,7 +6961,8 @@ static bool qcom_battmgr_caihong_handle_response(struct qcom_battmgr *battmgr,
 			battmgr->error = -EREMOTEIO;
 		} else {
 			if (le32_to_cpu(resp->intval.property) == USB_ADAP_TYPE) {
-				battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+				battmgr->usb.usb_type = qcom_battmgr_map_usb_type(
+					le32_to_cpu(resp->intval.value));
 			} else {
 				battmgr->oneplus_usb_in_status = le32_to_cpu(resp->intval.value);
 				caihong_protocol_input(!!(battmgr->oneplus_usb_in_status & 0xff));

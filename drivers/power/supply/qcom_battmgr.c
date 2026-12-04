@@ -357,6 +357,34 @@ struct qcom_battmgr {
 	struct mutex lock;
 };
 
+static unsigned int qcom_battmgr_map_usb_type(u32 raw)
+{
+	switch (raw) {
+	case POWER_SUPPLY_USB_TYPE_UNKNOWN:
+	case POWER_SUPPLY_USB_TYPE_SDP:
+	case POWER_SUPPLY_USB_TYPE_DCP:
+	case POWER_SUPPLY_USB_TYPE_CDP:
+	case POWER_SUPPLY_USB_TYPE_ACA:
+	case POWER_SUPPLY_USB_TYPE_C:
+	case POWER_SUPPLY_USB_TYPE_PD:
+	case POWER_SUPPLY_USB_TYPE_PD_DRP:
+	case POWER_SUPPLY_USB_TYPE_PD_PPS:
+	case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
+		return raw;
+	case POWER_SUPPLY_USB_TYPE_PD_SPR_AVS:
+	case POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS:
+		return POWER_SUPPLY_USB_TYPE_PD_PPS;
+	default:
+		/*
+		 * Qualcomm/Oplus ADSP USB_ADAP_TYPE reports vendor adapter IDs
+		 * (e.g. 17 for proprietary fast chargers) outside Linux's
+		 * enum power_supply_usb_type. Map them to DCP so sysfs does not
+		 * fail with -EINVAL/dmesg spam and VOOC/DCP consumers work.
+		 */
+		return POWER_SUPPLY_USB_TYPE_DCP;
+	}
+}
+
 #include "qcom_battmgr_caihong_hooks.inc"
 
 static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
@@ -1558,7 +1586,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
 			break;
 		case USB_TYPE:
-			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+			battmgr->usb.usb_type = qcom_battmgr_map_usb_type(
+				le32_to_cpu(resp->intval.value));
 			break;
 		default:
 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
