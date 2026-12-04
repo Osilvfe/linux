@@ -1142,6 +1142,11 @@ static int ath12k_core_hw_group_start(struct ath12k_hw_group *ag)
 	if (test_bit(ATH12K_GROUP_FLAG_REGISTERED, &ag->flags)) {
 		ret = ath12k_core_mlo_setup(ag);
 		if (WARN_ON(ret)) {
+			for (i = 0; i < ag->num_devices; i++) {
+				ab = ag->ab[i];
+				if (ab)
+					ath12k_thermal_unregister(ab);
+			}
 			ath12k_mac_unregister(ag);
 			goto err_mac_destroy;
 		}
@@ -1369,7 +1374,6 @@ static int ath12k_core_reconfigure_on_crash(struct ath12k_base *ab)
 
 	mutex_lock(&ab->core_lock);
 	ath12k_link_sta_rhash_tbl_destroy(ab);
-	ath12k_thermal_unregister(ab);
 	ath12k_dp_pdev_free(ab);
 	ath12k_ce_cleanup_pipes(ab);
 	ath12k_wmi_detach(ab);
