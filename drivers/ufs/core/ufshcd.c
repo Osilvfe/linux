@@ -14,6 +14,7 @@
 #include <linux/nls.h>
 #include <linux/of.h>
 #include <linux/bitfield.h>
+#include <linux/blk-mq.h>
 #include <linux/blk-pm.h>
 #include <linux/blkdev.h>
 #include <linux/clk.h>
@@ -5495,7 +5496,7 @@ static void ufshcd_lu_init(struct ufs_hba *hba, struct scsi_device *sdev)
 {
 	int len = QUERY_DESC_MAX_SIZE;
 	u8 lun = ufshcd_scsi_to_upiu_lun(sdev->lun);
-	u8 lun_qdepth = hba->nutrs;
+	int lun_qdepth = hba->nutrs;
 	u8 *desc_buf;
 	int ret;
 
@@ -5518,6 +5519,13 @@ static void ufshcd_lu_init(struct ufs_hba *hba, struct scsi_device *sdev)
 		 * use the smaller between UFSHCI CAP.NUTRS and UFS LU bLUQueueDepth
 		 */
 		lun_qdepth = min_t(int, desc_buf[UNIT_DESC_PARAM_LU_Q_DEPTH], hba->nutrs);
+	} else if (hba->dev_info.bqueuedepth) {
+		/*
+		 * In shared queueing architecture, bLUQueueDepth is 0 and LUs
+		 * share the device-wide bQueueDepth. Clamp to cmd_per_lun so
+		 * reserved slots remain available.
+		 */
+		lun_qdepth = min_t(int, lun_qdepth, hba->host->cmd_per_lun);
 	}
 	/*
 	 * According to UFS device specification, the write protection mode is only supported by
@@ -5562,12 +5570,10 @@ static void ufshcd_lu_init(struct ufs_hba *hba, struct scsi_device *sdev)
 set_qdepth:
 	/*
 	 * For WLUNs that don't support unit descriptor, queue depth is set to 1.
-	 * For LUs whose bLUQueueDepth == 0, use the UFS device-wide queue depth
-	 * when valid; some firmware reports a working global bQueueDepth while
-	 * leaving the unit descriptor field zero.
+	 * In shared queueing mode, ensure fallback paths also respect cmd_per_lun.
 	 */
-	if (!lun_qdepth && hba->dev_info.bqueuedepth)
-		lun_qdepth = hba->dev_info.bqueuedepth;
+	if (hba->dev_info.bqueuedepth)
+		lun_qdepth = min_t(int, lun_qdepth, hba->host->cmd_per_lun);
 	dev_dbg(hba->dev, "Set LU %x queue depth %d\n", lun, lun_qdepth);
 	scsi_change_queue_depth(sdev, lun_qdepth);
 }
@@ -8923,11 +8929,34 @@ static int ufs_get_device_desc(struct ufs_hba *hba)
 	 * architecture is supported. bQueueDepth is zero if the shared queueing
 	 * architecture is not supported.
 	 */
-	if (dev_info->bqueuedepth)
-		shost->cmd_per_lun = min(hba->nutrs, dev_info->bqueuedepth) -
-				     UFSHCD_NUM_RESERVED;
-	else
+	if (dev_info->bqueuedepth) {
+		shost->cmd_per_lun = max_t(int,
+					   min(hba->nutrs, dev_info->bqueuedepth) -
+					   UFSHCD_NUM_RESERVED, 1);
+		if (dev_info->bqueuedepth < hba->nutrs) {
+			/*
+			 * Cap host-wide concurrency across all LUs to the
+			 * device's shared queue depth before any LUs are
+			 * scanned. Shrink the shared blk-mq tag bitmap within
+			 * its allocated capacity and update MCQ MAC so neither
+			 * blk-mq nor the controller exceeds bQueueDepth.
+			 */
+			shost->can_queue = shost->cmd_per_lun;
+			if (shost->tag_set.shared_tags)
+				sbitmap_queue_resize(&shost->tag_set.shared_tags->bitmap_tags,
+						     shost->can_queue);
+			shost->tag_set.queue_depth = shost->can_queue +
+						     shost->nr_reserved_cmds;
+			if (hba->mcq_enabled)
+				ufshcd_mcq_config_mac(hba, dev_info->bqueuedepth);
+			dev_info(hba->dev,
+				 "Shared bQueueDepth=%u < nutrs=%d, capping can_queue to %d\n",
+				 dev_info->bqueuedepth, hba->nutrs,
+				 shost->can_queue);
+		}
+	} else {
 		shost->cmd_per_lun = shost->can_queue;
+	}
 
 	dev_info->rtt_cap = desc_buf[DEVICE_DESC_PARAM_RTT_CAP];
 
@@ -9366,18 +9395,21 @@ err:
 static void ufshcd_config_mcq(struct ufs_hba *hba)
 {
 	int ret;
+	u32 mac = hba->dev_info.bqueuedepth ?
+		  min_t(u32, hba->nutrs, hba->dev_info.bqueuedepth) :
+		  hba->nutrs;
 
 	ret = ufshcd_mcq_vops_config_esi(hba);
 	hba->mcq_esi_enabled = !ret;
 	dev_info(hba->dev, "ESI %sconfigured\n", ret ? "is not " : "");
 
 	ufshcd_mcq_make_queues_operational(hba);
-	ufshcd_mcq_config_mac(hba, hba->nutrs);
+	ufshcd_mcq_config_mac(hba, mac);
 
 	dev_info(hba->dev, "MCQ configured, nr_queues=%d, io_queues=%d, read_queue=%d, poll_queues=%d, queue_depth=%d\n",
 		 hba->nr_hw_queues, hba->nr_queues[HCTX_TYPE_DEFAULT],
 		 hba->nr_queues[HCTX_TYPE_READ], hba->nr_queues[HCTX_TYPE_POLL],
-		 hba->nutrs);
+		 mac);
 }
 
 /**
