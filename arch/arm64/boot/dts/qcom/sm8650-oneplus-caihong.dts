@@ -1659,3 +1659,14 @@
 &xo_board {
 	clock-frequency = <76800000>;
 };
+
+/*
+ * Disable cluster_sleep_1 (0x4100c344, system CXSD/AOSD power collapse) on
+ * Caihong: entering CXSD under ColorOS 16 / Gunyah either hard-resets the SoC
+ * immediately or leaves disp_cc_pll0 unable to lock (-ETIMEDOUT) on resume.
+ * Keep cluster_sleep_0 (0x41000044, APSS cluster rail power collapse) for
+ * reliable s2idle suspend/resume.
+ */
+&cluster_pd {
+	domain-idle-states = <&cluster_sleep_0>;
+};
