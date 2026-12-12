@@ -104,6 +104,21 @@ int qcom_battmgr_caihong_vooc_pd_allowed(void)
 }
 EXPORT_SYMBOL_GPL(qcom_battmgr_caihong_vooc_pd_allowed);
 
+/*
+ * Let VOOC probe a fixed-PD source the firmware did not identify as PD-SVOOC.
+ * The caller must already have ruled out a usable PPS source.
+ */
+int qcom_battmgr_caihong_vooc_pd_probe(u32 generation)
+{
+	if (generation != qcom_battmgr_caihong_source_generation())
+		return -ESTALE;
+	caihong_protocol_pd_svooc();
+
+	return caihong_protocol_pd_state(qcom_battmgr_caihong_source_generation(),
+					 false);
+}
+EXPORT_SYMBOL_GPL(qcom_battmgr_caihong_vooc_pd_probe);
+
 u32 qcom_battmgr_caihong_source_generation(void)
 {
 	u32 generation;

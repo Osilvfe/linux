@@ -142,6 +142,7 @@
 #define SC8547_VOOC_LOOSE_DET		0xd1
 #define SC8547_VOOC_TIMING_ACTIVE	0x60
 #define SC8547_VOOC_HANDSHAKE_TIMEOUT_MS	9000
+#define SC8547_VOOC_PD_PROBE_MAX		3
 #define SC8547_VOOC_AUTO_RETRY_MAX	3
 #define SC8547_VOOC_AUTO_RETRY_DELAY_MS	2000
 #define SC8547_VOOC_RECOVERY_RETRY_DELAY_MS	30000
@@ -434,6 +435,7 @@ struct sc8547_device {
 	bool vooc_cable_online;
 	bool vooc_cable_state_known;
 	bool vooc_source_blocked;
+	unsigned int vooc_pd_probe_count;
 	u32 vooc_source_generation;
 	bool vooc_cleanup_failed;
 	bool vooc_charge_inhibited;
@@ -4086,6 +4088,42 @@ static void sc8547_vooc_retry_workfn(struct work_struct *work)
 	atomic_set(&sc->vooc_retry_running, 0);
 }
 
+static bool vooc_pd_probe = true;
+module_param(vooc_pd_probe, bool, 0644);
+MODULE_PARM_DESC(vooc_pd_probe,
+		 "Probe VOOC on fixed-PD sources without a usable PPS APDO (default: enabled)");
+
+/*
+ * A VOOC adapter may settle a plain fixed PD contract without the firmware
+ * ever reporting it as PD-SVOOC.  Only call this without sc->lock held: the
+ * capability query takes the battmgr policy lock, whose holders call back into
+ * this driver.
+ */
+static int sc8547_vooc_probe_pd_source(struct sc8547_device *sc, u32 generation)
+{
+	int ret;
+
+	if (!READ_ONCE(vooc_pd_probe) ||
+	    sc->vooc_pd_probe_count >= SC8547_VOOC_PD_PROBE_MAX)
+		return -EOPNOTSUPP;
+	sc->vooc_pd_probe_count++;
+
+	ret = qcom_battmgr_caihong_source_has_pps();
+	if (ret < 0) {
+		dev_warn(sc->dev, "VOOC PD source capability query failed: %d\n", ret);
+		return ret;
+	}
+	if (ret) {
+		dev_info(sc->dev, "VOOC skipped: source offers PPS\n");
+		sc->vooc_pd_probe_count = SC8547_VOOC_PD_PROBE_MAX;
+		return -EOPNOTSUPP;
+	}
+
+	ret = qcom_battmgr_caihong_vooc_pd_probe(generation);
+	dev_info(sc->dev, "VOOC probing fixed-PD source without PPS: %d\n", ret);
+	return ret;
+}
+
 static void sc8547_vooc_cable_workfn(struct work_struct *work)
 {
 	struct sc8547_device *sc = container_of(to_delayed_work(work),
@@ -4161,6 +4199,7 @@ static void sc8547_vooc_cable_workfn(struct work_struct *work)
 		}
 		WRITE_ONCE(sc->vooc_cable_online, false);
 		WRITE_ONCE(sc->vooc_source_blocked, false);
+		sc->vooc_pd_probe_count = 0;
 		sc->vooc_cable_absent_count = 0;
 		sc->vooc_recovery_retry_count = 0;
 		sc8547_vooc_reset_curve(sc);
@@ -4177,6 +4216,13 @@ static void sc8547_vooc_cable_workfn(struct work_struct *work)
 	WRITE_ONCE(sc->vooc_cable_online, true);
 	sc->vooc_cable_absent_count = 0;
 	ret = sc8547_vooc_check_usb_source();
+	if (ret == -EOPNOTSUPP && !atomic_read(&sc->vooc_retry_running) &&
+	    !READ_ONCE(sc->vooc_initialized) &&
+	    !atomic_read(&sc->pps_running) && !READ_ONCE(sc->pps_prepared)) {
+		ret = sc8547_vooc_probe_pd_source(sc, generation);
+		if (!ret)
+			generation = qcom_battmgr_caihong_source_generation();
+	}
 	if (ret) {
 		if (ret != -EBUSY &&
 		    (atomic_read(&sc->vooc_retry_running) ||
@@ -4189,6 +4235,8 @@ static void sc8547_vooc_cable_workfn(struct work_struct *work)
 		}
 		if (ret == -EBUSY && !READ_ONCE(sc->vooc_source_blocked))
 			dev_info(sc->dev, "VOOC skipped: USB data port\n");
+		else if (ret != -EBUSY && !READ_ONCE(sc->vooc_source_blocked))
+			dev_info(sc->dev, "VOOC waiting: source not eligible (%d)\n", ret);
 		WRITE_ONCE(sc->vooc_source_blocked, true);
 		if (ret == -EBUSY)
 			qcom_battmgr_caihong_vooc_skip(generation);
