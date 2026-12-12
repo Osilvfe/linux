@@ -3076,7 +3076,7 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 			    ((sc->vooc_batt_model_done &&
 			      (((rx & 0x1e) >> 1) == SC8547_VOOC_CMD_ASK_FAST ||
 			       ((rx & 0x1e) >> 1) == SC8547_VOOC_CMD_ASK_CURRENT)) ||
-			     (sc->vooc_model_done && !sc->vooc_batt_remaining))) {
+			     (sc->vooc_batt_model_done && !sc->vooc_batt_remaining))) {
 				fast_entry_sent = true;
 				/* The vendor path votes WIRED_CHARGE_SUSPEND here.
 				 * Mainline has no Oplus votable, so use the equivalent
