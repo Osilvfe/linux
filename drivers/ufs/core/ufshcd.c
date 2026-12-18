@@ -5495,7 +5495,7 @@ static void ufshcd_lu_init(struct ufs_hba *hba, struct scsi_device *sdev)
 {
 	int len = QUERY_DESC_MAX_SIZE;
 	u8 lun = ufshcd_scsi_to_upiu_lun(sdev->lun);
-	u8 lun_qdepth = hba->nutrs;
+	int lun_qdepth = 0;
 	u8 *desc_buf;
 	int ret;
 
@@ -5562,12 +5562,18 @@ static void ufshcd_lu_init(struct ufs_hba *hba, struct scsi_device *sdev)
 set_qdepth:
 	/*
 	 * For WLUNs that don't support unit descriptor, queue depth is set to 1.
-	 * For LUs whose bLUQueueDepth == 0, use the UFS device-wide queue depth
-	 * when valid; some firmware reports a working global bQueueDepth while
-	 * leaving the unit descriptor field zero.
+	 * For LUs whose bLUQueueDepth == 0 (shared queueing architecture), the
+	 * device-wide bQueueDepth is the limit. Clamp to it and keep one slot
+	 * reserved for internal commands, as the SCSI host depth does.
 	 */
-	if (!lun_qdepth && hba->dev_info.bqueuedepth)
-		lun_qdepth = hba->dev_info.bqueuedepth;
+	if (!lun_qdepth) {
+		if (hba->dev_info.bqueuedepth)
+			lun_qdepth = max_t(int, 1,
+					   min_t(int, hba->dev_info.bqueuedepth,
+						 hba->nutrs) - UFSHCD_NUM_RESERVED);
+		else
+			lun_qdepth = hba->nutrs;
+	}
 	dev_dbg(hba->dev, "Set LU %x queue depth %d\n", lun, lun_qdepth);
 	scsi_change_queue_depth(sdev, lun_qdepth);
 }
