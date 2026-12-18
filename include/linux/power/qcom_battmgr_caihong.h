@@ -26,6 +26,7 @@ int qcom_battmgr_caihong_notify_fastchg_complete(struct power_supply *psy);
 int qcom_battmgr_caihong_source_has_pps(void);
 int qcom_battmgr_caihong_source_present(void);
 int qcom_battmgr_caihong_vooc_pd_allowed(void);
+int qcom_battmgr_caihong_vooc_pd_probe(u32 generation);
 u32 qcom_battmgr_caihong_source_generation(void);
 u32 qcom_battmgr_caihong_source_changed(u32 previous_generation);
 bool qcom_battmgr_caihong_pps_allowed(void);
@@ -69,6 +70,11 @@ static inline int qcom_battmgr_caihong_source_present(void)
 }
 
 static inline int qcom_battmgr_caihong_vooc_pd_allowed(void)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int qcom_battmgr_caihong_vooc_pd_probe(u32 generation)
 {
 	return -EOPNOTSUPP;
 }

@@ -142,6 +142,7 @@
 #define SC8547_VOOC_LOOSE_DET		0xd1
 #define SC8547_VOOC_TIMING_ACTIVE	0x60
 #define SC8547_VOOC_HANDSHAKE_TIMEOUT_MS	9000
+#define SC8547_VOOC_PD_PROBE_MAX		3
 #define SC8547_VOOC_AUTO_RETRY_MAX	3
 #define SC8547_VOOC_AUTO_RETRY_DELAY_MS	2000
 #define SC8547_VOOC_RECOVERY_RETRY_DELAY_MS	30000
@@ -177,7 +178,9 @@
 #define SC8547_VOOC_SECONDARY_ENABLE_MIN_IBUS_UA	1400000
 #define SC8547_VOOC_SECONDARY_DISABLE_MIN_IBUS_UA	1100000
 #define SC8547_VOOC_SECONDARY_SAMPLE_MS	25
+#define SC8547_VOOC_SECONDARY_CONFIG_SETTLE_MS	50
 #define SC8547_VOOC_SECONDARY_START_SETTLE_MS	500
+#define SC8547_VOOC_TX_REPORT_US	60000000LL
 #define SC8547_VOOC_SECONDARY_ENABLE_RETRY_MS	100
 #define SC8547_VOOC_SECONDARY_ENABLE_TIMEOUT_MS	5000
 #define SC8547_VOOC_SECONDARY_DISABLE_SAMPLES	20
@@ -434,6 +437,7 @@ struct sc8547_device {
 	bool vooc_cable_online;
 	bool vooc_cable_state_known;
 	bool vooc_source_blocked;
+	unsigned int vooc_pd_probe_count;
 	u32 vooc_source_generation;
 	bool vooc_cleanup_failed;
 	bool vooc_charge_inhibited;
@@ -1686,6 +1690,12 @@ static int sc8547_vooc_write_word(struct sc8547_device *sc,
 	return regmap_raw_write(sc->regmap, reg, data, sizeof(data));
 }
 
+enum sc8547_vooc_secondary_stage {
+	SC8547_SECONDARY_IDLE,		/* stopped, or running and confirmed */
+	SC8547_SECONDARY_CONFIGURED,	/* registers written, CP still off */
+	SC8547_SECONDARY_SETTLING,	/* CP on, switching not yet checked */
+};
+
 /*
  * The vendor VOOC entry initializes the downstream pump before arming the
  * primary PHY. Keep that setup local to the VOOC session and restore every
@@ -1714,6 +1724,8 @@ struct sc8547_vooc_secondary_state {
 	int last_vout_uv;
 	int last_tdie_mc;
 	unsigned int low_current_samples;
+	enum sc8547_vooc_secondary_stage start_stage;
+	s64 start_due_us;
 	bool enabled;
 	bool switching_confirmed;
 	bool reenable_needed;
@@ -1757,6 +1769,7 @@ static int sc8547_vooc_secondary_disable(
 	struct sc8547_device *sec = state->sc;
 	int ret;
 
+	state->start_stage = SC8547_SECONDARY_IDLE;
 	if (!state->locked || !state->enabled)
 		return 0;
 
@@ -1916,18 +1929,22 @@ disable_secondary:
 	return ret;
 }
 
-static int sc8547_vooc_secondary_enable(
+/*
+ * Starting the secondary needs a 50-ms and a 500-ms settle time.  The caller
+ * also answers the adapter's protocol frames, so never sleep here: each step
+ * returns at once and the session loop runs the next one when it is due.
+ */
+static int sc8547_vooc_secondary_configure(
 	struct sc8547_vooc_secondary_state *state,
-	int primary_ibus_ua, int *total_ibus_ua)
+	int primary_ibus_ua)
 {
 	struct sc8547_device *sec = state->sc;
 	int ret;
 
 	if (!state->locked || !state->valid)
 		return -ENODEV;
-	if (state->enabled)
-		return sc8547_vooc_secondary_monitor(state, primary_ibus_ua,
-						     total_ibus_ua);
+	if (state->enabled || state->start_stage != SC8547_SECONDARY_IDLE)
+		return -EBUSY;
 	if (primary_ibus_ua < SC8547_VOOC_SECONDARY_ENABLE_MIN_IBUS_UA)
 		return -EAGAIN;
 
@@ -1967,7 +1984,16 @@ static int sc8547_vooc_secondary_enable(
 	ret = regmap_write(sec->regmap, SC8547_REG_IBUS_CTRL, 0x02);
 	if (ret)
 		return ret;
-	msleep(50);
+	state->start_stage = SC8547_SECONDARY_CONFIGURED;
+	return 0;
+}
+
+static int sc8547_vooc_secondary_work_start(
+	struct sc8547_vooc_secondary_state *state)
+{
+	struct sc8547_device *sec = state->sc;
+	int ret;
+
 	ret = sc8547_set_charge_enabled(sec, true);
 	if (ret) {
 		dev_warn(sec->dev, "VOOC secondary work-start write failed: %d\n", ret);
@@ -1978,7 +2004,18 @@ static int sc8547_vooc_secondary_enable(
 	state->reenable_needed = false;
 	state->held_off_logged = false;
 	state->low_current_samples = 0;
-	msleep(SC8547_VOOC_SECONDARY_START_SETTLE_MS);
+	state->start_stage = SC8547_SECONDARY_SETTLING;
+	return 0;
+}
+
+static int sc8547_vooc_secondary_confirm(
+	struct sc8547_vooc_secondary_state *state,
+	int primary_ibus_ua, int *total_ibus_ua)
+{
+	struct sc8547_device *sec = state->sc;
+	int ret;
+
+	state->start_stage = SC8547_SECONDARY_IDLE;
 	ret = sc8547_vooc_secondary_monitor(state, primary_ibus_ua,
 						    total_ibus_ua);
 	if (ret) {
@@ -2641,6 +2678,9 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 	bool vooc_current_request_seen = false;
 	bool vooc_first_current_tx_failed = false;
 	bool vooc_tx_fail_seen = false;
+	u32 tx_fail_idle = 0, tx_fail_rx = 0;
+	s64 last_status_us = 0, max_status_gap_us = 0;
+	s64 next_tx_report_us = SC8547_VOOC_TX_REPORT_US;
 	bool vooc_cp_gate_pending = false;
 	bool vooc_session_ending = false;
 	bool continuous_session;
@@ -2941,6 +2981,26 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 			break;
 		}
 		flags = reg;
+		elapsed_us = ktime_us_delta(ktime_get(), start);
+		if (last_status_us)
+			max_status_gap_us = max(max_status_gap_us,
+						elapsed_us - last_status_us);
+		last_status_us = elapsed_us;
+		/* A failure next to RXDATA_DONE is often a normal 0x0f frame. */
+		if (flags & SC8547_VOOC_TXDATA_WR_FAIL) {
+			if (flags & SC8547_VOOC_RXDATA_DONE)
+				tx_fail_rx++;
+			else
+				tx_fail_idle++;
+		}
+		if (elapsed_us >= next_tx_report_us) {
+			dev_info(sc->dev,
+				 "VOOC link stats t=%llds wr_fail_idle=%u wr_fail_rx=%u max_poll_gap_us=%lld\n",
+				 div_s64(elapsed_us, USEC_PER_SEC),
+				 tx_fail_idle, tx_fail_rx, max_status_gap_us);
+			max_status_gap_us = 0;
+			next_tx_report_us = elapsed_us + SC8547_VOOC_TX_REPORT_US;
+		}
 		if (sc->vooc_current_change_sent) {
 			if (flags & (SC8547_VOOC_TXDATA_WR_FAIL |
 				     SC8547_VOOC_ERR_TRANS | SC8547_VOOC_NINTH_CLK_ERR)) {
@@ -3076,7 +3136,7 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 			    ((sc->vooc_batt_model_done &&
 			      (((rx & 0x1e) >> 1) == SC8547_VOOC_CMD_ASK_FAST ||
 			       ((rx & 0x1e) >> 1) == SC8547_VOOC_CMD_ASK_CURRENT)) ||
-			     (sc->vooc_model_done && !sc->vooc_batt_remaining))) {
+			     (sc->vooc_batt_model_done && !sc->vooc_batt_remaining))) {
 				fast_entry_sent = true;
 				/* The vendor path votes WIRED_CHARGE_SUSPEND here.
 				 * Mainline has no Oplus votable, so use the equivalent
@@ -3192,6 +3252,7 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 					}
 				}
 				if (secondary_state.enabled &&
+				    secondary_state.start_stage == SC8547_SECONDARY_IDLE &&
 				    elapsed_us >= next_secondary_sample_us) {
 					ret = sc8547_vooc_secondary_monitor(
 						&secondary_state, ibus_ua,
@@ -3433,6 +3494,7 @@ sample_adc:
 					}
 					if (vooc_cp_status_confirmed &&
 					    secondary_state.valid &&
+					    secondary_state.start_stage == SC8547_SECONDARY_IDLE &&
 					    (!secondary_enable_attempted ||
 					     secondary_state.reenable_needed) &&
 					    elapsed_us >= next_secondary_enable_us) {
@@ -3468,22 +3530,48 @@ sample_adc:
 							}
 						} else {
 							secondary_enable_attempted = true;
-							ret = sc8547_vooc_secondary_enable(
-								&secondary_state, ibus_ua,
-								&secondary_total_ibus_ua);
+							ret = sc8547_vooc_secondary_configure(
+								&secondary_state, ibus_ua);
 							if (ret) {
 								dev_warn(sc->dev,
 									 "VOOC secondary CP start failed: %d\n",
 									 ret);
 								break;
 							}
-							sc->vooc_last_total_ibus_ua =
-								secondary_total_ibus_ua;
-							next_secondary_sample_us = elapsed_us +
-								SC8547_VOOC_SECONDARY_SAMPLE_MS * 1000LL;
+							secondary_state.start_due_us =
+								ktime_us_delta(ktime_get(), start) +
+								SC8547_VOOC_SECONDARY_CONFIG_SETTLE_MS * 1000LL;
 						}
 					}
+					if (secondary_state.start_stage ==
+						SC8547_SECONDARY_CONFIGURED &&
+					    elapsed_us >= secondary_state.start_due_us) {
+						ret = sc8547_vooc_secondary_work_start(
+							&secondary_state);
+						if (ret)
+							break;
+						secondary_state.start_due_us =
+							ktime_us_delta(ktime_get(), start) +
+							SC8547_VOOC_SECONDARY_START_SETTLE_MS * 1000LL;
+					} else if (secondary_state.start_stage ==
+							SC8547_SECONDARY_SETTLING &&
+						   elapsed_us >= secondary_state.start_due_us) {
+						ret = sc8547_vooc_secondary_confirm(
+							&secondary_state, ibus_ua,
+							&secondary_total_ibus_ua);
+						if (ret) {
+							dev_warn(sc->dev,
+								 "VOOC secondary CP start failed: %d\n",
+								 ret);
+							break;
+						}
+						sc->vooc_last_total_ibus_ua =
+							secondary_total_ibus_ua;
+						next_secondary_sample_us = elapsed_us +
+							SC8547_VOOC_SECONDARY_SAMPLE_MS * 1000LL;
+					}
 					if (secondary_state.enabled &&
+					    secondary_state.start_stage == SC8547_SECONDARY_IDLE &&
 					    elapsed_us >= next_secondary_sample_us) {
 						ret = sc8547_vooc_secondary_monitor(
 							&secondary_state, ibus_ua,
@@ -3722,6 +3810,9 @@ out_cleanup:
 			 rx_count, sc->vooc_last_vbus_uv,
 			 cleanup_vbus_uv);
 	sc->vooc_last_rx_count = rx_count;
+	dev_info(sc->dev,
+		 "VOOC link stats at end: wr_fail_idle=%u wr_fail_rx=%u max_poll_gap_us=%lld\n",
+		 tx_fail_idle, tx_fail_rx, max_status_gap_us);
 	dev_info(sc->dev,
 		 "VOOC session rc=%d frames=%u vbus_uv=%d ibus_ua=%d\n",
 		 ret, rx_count, sc->vooc_last_vbus_uv,
@@ -4086,6 +4177,42 @@ static void sc8547_vooc_retry_workfn(struct work_struct *work)
 	atomic_set(&sc->vooc_retry_running, 0);
 }
 
+static bool vooc_pd_probe = true;
+module_param(vooc_pd_probe, bool, 0644);
+MODULE_PARM_DESC(vooc_pd_probe,
+		 "Probe VOOC on fixed-PD sources without a usable PPS APDO (default: enabled)");
+
+/*
+ * A VOOC adapter may settle a plain fixed PD contract without the firmware
+ * ever reporting it as PD-SVOOC.  Only call this without sc->lock held: the
+ * capability query takes the battmgr policy lock, whose holders call back into
+ * this driver.
+ */
+static int sc8547_vooc_probe_pd_source(struct sc8547_device *sc, u32 generation)
+{
+	int ret;
+
+	if (!READ_ONCE(vooc_pd_probe) ||
+	    sc->vooc_pd_probe_count >= SC8547_VOOC_PD_PROBE_MAX)
+		return -EOPNOTSUPP;
+	sc->vooc_pd_probe_count++;
+
+	ret = qcom_battmgr_caihong_source_has_pps();
+	if (ret < 0) {
+		dev_warn(sc->dev, "VOOC PD source capability query failed: %d\n", ret);
+		return ret;
+	}
+	if (ret) {
+		dev_info(sc->dev, "VOOC skipped: source offers PPS\n");
+		sc->vooc_pd_probe_count = SC8547_VOOC_PD_PROBE_MAX;
+		return -EOPNOTSUPP;
+	}
+
+	ret = qcom_battmgr_caihong_vooc_pd_probe(generation);
+	dev_info(sc->dev, "VOOC probing fixed-PD source without PPS: %d\n", ret);
+	return ret;
+}
+
 static void sc8547_vooc_cable_workfn(struct work_struct *work)
 {
 	struct sc8547_device *sc = container_of(to_delayed_work(work),
@@ -4161,6 +4288,7 @@ static void sc8547_vooc_cable_workfn(struct work_struct *work)
 		}
 		WRITE_ONCE(sc->vooc_cable_online, false);
 		WRITE_ONCE(sc->vooc_source_blocked, false);
+		sc->vooc_pd_probe_count = 0;
 		sc->vooc_cable_absent_count = 0;
 		sc->vooc_recovery_retry_count = 0;
 		sc8547_vooc_reset_curve(sc);
@@ -4177,6 +4305,13 @@ static void sc8547_vooc_cable_workfn(struct work_struct *work)
 	WRITE_ONCE(sc->vooc_cable_online, true);
 	sc->vooc_cable_absent_count = 0;
 	ret = sc8547_vooc_check_usb_source();
+	if (ret == -EOPNOTSUPP && !atomic_read(&sc->vooc_retry_running) &&
+	    !READ_ONCE(sc->vooc_initialized) &&
+	    !atomic_read(&sc->pps_running) && !READ_ONCE(sc->pps_prepared)) {
+		ret = sc8547_vooc_probe_pd_source(sc, generation);
+		if (!ret)
+			generation = qcom_battmgr_caihong_source_generation();
+	}
 	if (ret) {
 		if (ret != -EBUSY &&
 		    (atomic_read(&sc->vooc_retry_running) ||
@@ -4189,6 +4324,8 @@ static void sc8547_vooc_cable_workfn(struct work_struct *work)
 		}
 		if (ret == -EBUSY && !READ_ONCE(sc->vooc_source_blocked))
 			dev_info(sc->dev, "VOOC skipped: USB data port\n");
+		else if (ret != -EBUSY && !READ_ONCE(sc->vooc_source_blocked))
+			dev_info(sc->dev, "VOOC waiting: source not eligible (%d)\n", ret);
 		WRITE_ONCE(sc->vooc_source_blocked, true);
 		if (ret == -EBUSY)
 			qcom_battmgr_caihong_vooc_skip(generation);
