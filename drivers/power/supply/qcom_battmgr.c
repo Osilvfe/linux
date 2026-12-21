@@ -357,6 +357,25 @@ struct qcom_battmgr {
 	struct mutex lock;
 };
 
+/*
+ * The firmware numbers its adapter types after the original power_supply enum,
+ * where 9 is the proprietary "BrickID" type.  The kernel enum has since gained
+ * the SPR AVS entries in front of APPLE_BRICK_ID, so the raw value can only be
+ * used as is up to PD_PPS.
+ */
+#define BATTMGR_FW_USB_TYPE_PD_PPS	8
+#define BATTMGR_FW_USB_TYPE_BRICK_ID	9
+
+static unsigned int qcom_battmgr_fw_usb_type(u32 type)
+{
+	if (type <= BATTMGR_FW_USB_TYPE_PD_PPS)
+		return type;
+	if (type == BATTMGR_FW_USB_TYPE_BRICK_ID)
+		return POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
+
+	return POWER_SUPPLY_USB_TYPE_UNKNOWN;
+}
+
 #include "qcom_battmgr_caihong_hooks.inc"
 
 static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
@@ -1558,7 +1577,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->usb.current_limit = le32_to_cpu(resp->intval.value);
 			break;
 		case USB_TYPE:
-			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
+			battmgr->usb.usb_type =
+				qcom_battmgr_fw_usb_type(le32_to_cpu(resp->intval.value));
 			break;
 		default:
 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
