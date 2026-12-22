@@ -1321,7 +1321,8 @@ static int sc8547_psy_get_property(struct power_supply *psy,
  */
 static void sc8547_cancel_policy(struct sc8547_device *sc, const char *reason)
 {
-	dev_info(sc->dev, "PPS session cancelled by %s\n", reason);
+	if (atomic_read(&sc->pps_running) || READ_ONCE(sc->pps_prepared))
+		dev_info(sc->dev, "PPS session cancelled by %s\n", reason);
 	atomic_set(&sc->policy_cancel, 1);
 }
 
