@@ -10,6 +10,7 @@
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of_device.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/power/qcom_battmgr_caihong.h>
 #include <linux/property.h>
@@ -1750,6 +1751,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		return -ENOMEM;
 
 	battmgr->dev = dev;
+	dev_set_drvdata(dev, battmgr);
 
 	psy_cfg.drv_data = battmgr;
 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
@@ -1854,6 +1856,25 @@ static void qcom_battmgr_remove(struct auxiliary_device *adev)
 	cancel_work_sync(&battmgr->enable_work);
 }
 
+static int qcom_battmgr_resume(struct device *dev)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+
+	if (!battmgr || !READ_ONCE(battmgr->service_up))
+		return 0;
+
+	power_supply_changed(battmgr->bat_psy);
+	power_supply_changed(battmgr->usb_psy);
+	power_supply_changed(battmgr->wls_psy);
+	if (battmgr->ac_psy)
+		power_supply_changed(battmgr->ac_psy);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(qcom_battmgr_pm_ops, NULL,
+				qcom_battmgr_resume);
+
 static const struct auxiliary_device_id qcom_battmgr_id_table[] = {
 	{ .name = "pmic_glink.power-supply", },
 	{},
@@ -1864,6 +1885,9 @@ static struct auxiliary_driver qcom_battmgr_driver = {
 	.name = "pmic_glink_power_supply",
 	.probe = qcom_battmgr_probe,
 	.remove = qcom_battmgr_remove,
+	.driver = {
+		.pm = pm_sleep_ptr(&qcom_battmgr_pm_ops),
+	},
 	.id_table = qcom_battmgr_id_table,
 };
 
