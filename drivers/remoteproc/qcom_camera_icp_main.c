@@ -11,7 +11,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/elf.h>
 #include <linux/firmware.h>
-#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -2624,7 +2624,7 @@ static int qcom_camera_icp_start(struct rproc *rproc)
 	writel(CAMERA_ICP_WDOG_BITE, icp->csr + CAMERA_ICP_IRQ_MASK);
 	enable_irq(icp->watchdog_irq);
 
-	ret = qcom_scm_pas_auth_and_reset(icp->pas_id);
+	ret = qcom_pas_auth_and_reset(icp->pas_id);
 	if (ret) {
 		dev_err(icp->dev, "failed to authenticate and start firmware: %d\n",
 			ret);
@@ -2638,7 +2638,7 @@ static int qcom_camera_icp_start(struct rproc *rproc)
 	return 0;
 
 shutdown_firmware:
-	qcom_scm_pas_shutdown(icp->pas_id);
+	qcom_pas_shutdown(icp->pas_id);
 disable_watchdog:
 	writel(0, icp->csr + CAMERA_ICP_IRQ_MASK);
 	disable_irq(icp->watchdog_irq);
@@ -2661,7 +2661,7 @@ static int qcom_camera_icp_stop(struct rproc *rproc)
 	writel(0, icp->csr + CAMERA_ICP_IRQ_MASK);
 	disable_irq(icp->watchdog_irq);
 
-	ret = qcom_scm_pas_shutdown(icp->pas_id);
+	ret = qcom_pas_shutdown(icp->pas_id);
 	if (ret)
 		dev_err(icp->dev, "failed to shut down firmware: %d\n", ret);
 
@@ -2764,10 +2764,10 @@ static int qcom_camera_icp_probe(struct platform_device *pdev)
 	int irq;
 	int ret;
 
-	if (!qcom_scm_is_available())
+	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
 
-	if (!qcom_scm_pas_supported(CAMERA_ICP_PAS_ID))
+	if (!qcom_pas_supported(CAMERA_ICP_PAS_ID))
 		return dev_err_probe(dev, -EOPNOTSUPP,
 				     "PAS %u is not supported\n",
 				     CAMERA_ICP_PAS_ID);

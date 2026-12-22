@@ -164,7 +164,7 @@ static int native_configure(struct native_camera *camera,
 	}
 	for (index = 0; index < ARRAY_SIZE(subdevs); index++) {
 		format.pad = 0;
-		ret = v4l2_subdev_call(subdevs[index], pad, set_fmt, NULL, &format);
+		ret = v4l2_subdev_call(subdevs[index], pad, set_fmt, NULL, NULL, &format);
 		if (ret)
 			goto unlock;
 		if (index) {

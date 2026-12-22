@@ -184,7 +184,7 @@ static vm_fault_t gunyah_gmem_host_fault(struct vm_fault *vmf)
 		folio_put(folio);
 		return VM_FAULT_SIGBUS;
 	}
-	/* gunyah_gmem_launder_folio should clear the private bit if it returns 0 */
+	/* gunyah_gmem_launder_folio should clear the private marker if it returns 0 */
 	if (WARN_ON_ONCE(folio_test_private(folio))) {
 		folio_unlock(folio);
 		folio_put(folio);
@@ -790,7 +790,7 @@ int gunyah_gmem_share_parcel(struct gunyah_vm *ghvm,
 		folio = gunyah_gmem_get_folio(file_inode(b->file), i);
 		if (!folio) {
 			ret = -ENOMEM;
-			goto out_unlocked;
+			goto out;
 		}
 
 		if (lend) {
@@ -798,9 +798,9 @@ int gunyah_gmem_share_parcel(struct gunyah_vm *ghvm,
 				folio_unlock(folio);
 				folio_put(folio);
 				ret = -EPERM;
-				goto out_unlocked;
+				goto out;
 			}
-			folio_set_private(folio);
+			folio_attach_private(folio, (void *)1);
 		}
 
 		nr_entries++;
@@ -870,13 +870,12 @@ out:
 		if (ret) {
 			if (folio_test_private(folio)) {
 				gunyah_folio_host_reclaim(folio);
-				folio_clear_private(folio);
+				folio_detach_private(folio);
 			}
 			folio_put(folio);
 		}
 		folio_put(folio);
 	}
-out_unlocked:
 	return ret;
 }
 
@@ -908,7 +907,7 @@ int gunyah_gmem_reclaim_parcel(struct gunyah_vm *ghvm,
 		while (remaining) {
 			if (folio_test_private(folio))
 				gunyah_folio_host_reclaim(folio);
-			folio_clear_private(folio);
+			folio_detach_private(folio);
 			folio_put(folio);
 			remaining -= folio_size(folio);
 			folio = folio_next(folio);

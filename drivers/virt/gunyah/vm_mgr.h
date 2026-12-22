@@ -243,13 +243,11 @@ static bool folio_mmapped(struct folio *folio)
  */
 static inline bool gunyah_folio_lend_safe(struct folio *folio)
 {
-	long i;
-
 	if (folio_mapped(folio) || folio_mmapped(folio))
 		return false;
 
-	for (i = 0; i < folio_nr_pages(folio); i++)
-		set_direct_map_invalid_noflush(folio_page(folio, i));
+	set_direct_map_invalid_noflush(folio_page(folio, 0),
+				       folio_nr_pages(folio));
 	/**
 	 * No need to flush tlb on armv8/9: hypervisor will flush when it
 	 * removes from our stage 2
@@ -265,9 +263,8 @@ static inline bool gunyah_folio_lend_safe(struct folio *folio)
  */
 static inline void gunyah_folio_host_reclaim(struct folio *folio)
 {
-	long i;
-	for (i = 0; i < folio_nr_pages(folio); i++)
-		set_direct_map_default_noflush(folio_page(folio, i));
+	set_direct_map_default_noflush(folio_page(folio, 0),
+				       folio_nr_pages(folio));
 }
 
 int gunyah_vm_parcel_to_paged(struct gunyah_vm *ghvm,

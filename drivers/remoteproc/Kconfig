@@ -183,7 +183,7 @@ config QCOM_CAMERA_ICP
 	depends on INTERCONNECT
 	select AUXILIARY_BUS
 	select QCOM_MDT_LOADER
-	select QCOM_SCM
+	select QCOM_PAS
 	help
 	  Say y or m here to enable the remoteproc loader for the Camera
 	  Image Control Processor found on recent Qualcomm platforms. The

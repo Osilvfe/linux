@@ -4,6 +4,7 @@
  */
 
 #include "drm/drm_bridge_connector.h"
+#include <drm/drm_panel.h>
 
 #include "msm_kms.h"
 #include "dsi.h"

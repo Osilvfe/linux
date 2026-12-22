@@ -652,6 +652,7 @@ static int sc820cs_get_fmt(struct v4l2_subdev *sd,
 }
 
 static int sc820cs_set_fmt(struct v4l2_subdev *sd,
+			   const struct v4l2_subdev_client_info *ci,
 			   struct v4l2_subdev_state *state,
 			   struct v4l2_subdev_format *fmt)
 {
@@ -688,6 +689,7 @@ static int sc820cs_set_fmt(struct v4l2_subdev *sd,
 }
 
 static int sc820cs_get_selection(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_selection *sel)
 {
