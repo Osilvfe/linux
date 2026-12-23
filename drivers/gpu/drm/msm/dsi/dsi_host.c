@@ -1914,11 +1914,49 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 	drm_dsc_set_const_params(dsc);
 	drm_dsc_set_rc_buf_thresh(dsc);
 
-	/* DPU supports only pre-SCR panels */
-	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
-	if (ret) {
-		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
-		return ret;
+	if (dsc->dsc_version_major == 1 && dsc->dsc_version_minor == 2) {
+		unsigned int bpp = dsc->bits_per_pixel >> 4;
+		unsigned int bpg_offset;
+		unsigned int uncompressed_bpg_rate;
+
+		ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_2_444);
+		if (ret) {
+			DRM_DEV_ERROR(&msm_host->pdev->dev,
+				      "could not find DSC 1.2 RC parameters\n");
+			return ret;
+		}
+
+		/*
+		 * VESA DSC 1.2a Table E-2 / Qualcomm SDE slice_height-dependent
+		 * first_line_bpg_offset (for slice_height=20, 8bpp/8bpc:
+		 * first_line_bpg_offset=13, nfl_bpg_offset=0x057a,
+		 * scale_increment_interval=0x021e, initial_dec_delay=0x0297).
+		 */
+		if (dsc->slice_height >= 8) {
+			unsigned int delta = dsc->slice_height - 8;
+
+			if (delta > 34)
+				delta = 34;
+			bpg_offset = 12 + (9 * delta) / 100;
+		} else if (dsc->slice_height > 0) {
+			bpg_offset = 2 * (dsc->slice_height - 1);
+		} else {
+			bpg_offset = 0;
+		}
+
+		uncompressed_bpg_rate = (3 * dsc->bits_per_component + 2) * 3;
+		if (uncompressed_bpg_rate > 3 * bpp &&
+		    bpg_offset > uncompressed_bpg_rate - 3 * bpp)
+			bpg_offset = uncompressed_bpg_rate - 3 * bpp;
+		dsc->first_line_bpg_offset = bpg_offset;
+	} else {
+		/* DPU supports only pre-SCR panels for DSC 1.1 */
+		ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
+		if (ret) {
+			DRM_DEV_ERROR(&msm_host->pdev->dev,
+				      "could not find DSC RC parameters\n");
+			return ret;
+		}
 	}
 
 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
