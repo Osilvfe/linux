@@ -501,6 +501,10 @@ static int csot_init_sequence(struct nt36532 *ctx)
 
 	/* Enable DSC */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x90, 0x03);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x91,
+				     0x89, 0xa8, 0x00, 0x14, 0xd2, 0x00, 0x00, 0x00,
+				     0x02, 0x1e, 0x00, 0x0a, 0x05, 0x7a, 0x03, 0xaa);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x92, 0x10, 0xf0);
 	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
 	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &pps);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9d, 0x01);
