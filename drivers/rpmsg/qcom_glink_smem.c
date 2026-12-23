@@ -10,6 +10,8 @@
 #include <linux/of_irq.h>
 #include <linux/interrupt.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/mailbox_client.h>
 #include <linux/mfd/syscon.h>
 #include <linux/slab.h>
@@ -224,6 +226,35 @@ static void qcom_glink_smem_release(struct device *dev)
 	kfree(smem);
 }
 
+static int qcom_glink_smem_resume(struct device *dev)
+{
+	struct qcom_glink_smem *smem = container_of(dev, struct qcom_glink_smem, dev);
+	unsigned long flags;
+
+	if (!smem->glink || device_may_wakeup(dev))
+		return 0;
+
+	/*
+	 * When the IPCC doorbell was masked during suspend, drain any packets
+	 * queued in the SMEM RX FIFO so clients do not miss notifications if
+	 * an edge arrived while disabled.
+	 */
+	disable_irq(smem->irq);
+	local_irq_save(flags);
+	qcom_glink_native_rx(smem->glink);
+	local_irq_restore(flags);
+	enable_irq(smem->irq);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(qcom_glink_smem_pm_ops, NULL,
+				qcom_glink_smem_resume);
+
+static const struct device_type qcom_glink_smem_dev_type = {
+	.pm = pm_sleep_ptr(&qcom_glink_smem_pm_ops),
+};
+
 struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 						 struct device_node *node)
 {
@@ -246,6 +277,7 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 	dev->parent = parent;
 	dev->of_node = node;
 	dev->release = qcom_glink_smem_release;
+	dev->type = &qcom_glink_smem_dev_type;
 	dev_set_name(dev, "%s:%pOFn", dev_name(parent->parent), node);
 	ret = device_register(dev);
 	if (ret) {
@@ -313,8 +345,7 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 
 	smem->irq = of_irq_get(smem->dev.of_node, 0);
 	ret = devm_request_irq(&smem->dev, smem->irq, qcom_glink_smem_intr,
-			       IRQF_NO_SUSPEND | IRQF_NO_AUTOEN,
-			       "glink-smem", smem);
+			       IRQF_NO_AUTOEN, "glink-smem", smem);
 	if (ret) {
 		dev_err(&smem->dev, "failed to request IRQ\n");
 		goto err_put_dev;
@@ -353,9 +384,25 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 
 	smem->glink = glink;
 
+	/*
+	 * Treat the GLINK SMEM interrupt as a wakeup source, but keep it
+	 * disabled by default so routine remoteproc notifications (such as
+	 * periodic ADSP battery updates) do not wake the AP from deep suspend
+	 * on systems without autosleep. Userspace can opt in via power/wakeup.
+	 */
+	device_set_wakeup_capable(dev, true);
+	ret = dev_pm_set_wake_irq(dev, smem->irq);
+	if (ret) {
+		dev_err(dev, "failed to set wake irq: %d\n", ret);
+		goto err_remove_glink;
+	}
+
 	enable_irq(smem->irq);
 
 	return smem;
+
+err_remove_glink:
+	qcom_glink_native_remove(glink);
 
 err_free_mbox:
 	mbox_free_channel(smem->mbox_chan);
@@ -371,6 +418,7 @@ void qcom_glink_smem_unregister(struct qcom_glink_smem *smem)
 {
 	struct qcom_glink *glink = smem->glink;
 
+	dev_pm_clear_wake_irq(&smem->dev);
 	disable_irq(smem->irq);
 
 	qcom_glink_native_remove(glink);
