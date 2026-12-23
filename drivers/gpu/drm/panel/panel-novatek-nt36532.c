@@ -350,7 +350,6 @@ static int nt36532_mode_switch(struct drm_panel *panel,
 
 	mode = &ctx->panel_info->modes[new_index];
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb2, mode->refresh_b2);
-	mipi_dsi_msleep(&dsi_ctx, 64);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xb3, mode->refresh_b3);
 
 	return dsi_ctx.accum_err;
