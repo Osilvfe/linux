@@ -301,7 +301,8 @@ static void ucsi_poll_worker(struct work_struct *work)
 {
 	struct ucsi_work *uwork = container_of(work, struct ucsi_work, work.work);
 	struct ucsi_connector *con = uwork->con;
-	int ret;
+	bool suspended;
+	int ret = 0;
 
 	mutex_lock(&con->lock);
 
@@ -312,7 +313,23 @@ static void ucsi_poll_worker(struct work_struct *work)
 		return;
 	}
 
-	ret = uwork->cb(con);
+	/*
+	 * While suspended, park the task instead of running or dropping it:
+	 * keep it on partner_tasks but leave it unqueued, so no UCSI command
+	 * reaches the PPM and the pending PDO, Alt Mode, cable or identity
+	 * discovery is resumed by ucsi_resume_work() after the notification
+	 * enable is restored.  This also covers a task that was already
+	 * waiting for con->lock when suspend started.
+	 */
+	suspended = test_bit(UCSI_SUSPENDED, &con->ucsi->flags);
+	if (!suspended)
+		ret = uwork->cb(con);
+
+	/* Suspend may have started while the callback was running. */
+	if (suspended || test_bit(UCSI_SUSPENDED, &con->ucsi->flags)) {
+		mutex_unlock(&con->lock);
+		return;
+	}
 
 	if (uwork->count-- && (ret == -EBUSY || ret == -ETIMEDOUT)) {
 		queue_delayed_work(con->wq, &uwork->work, uwork->delay);
@@ -330,7 +347,7 @@ static int ucsi_partner_task(struct ucsi_connector *con,
 {
 	struct ucsi_work *uwork;
 
-	if (!con->partner)
+	if (!con->partner || test_bit(UCSI_SUSPENDED, &con->ucsi->flags))
 		return 0;
 
 	uwork = kzalloc_obj(*uwork);
@@ -1562,6 +1579,9 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
 {
 	struct ucsi_connector *con;
 
+	if (test_bit(UCSI_SUSPENDED, &ucsi->flags))
+		return;
+
 	if (!(ucsi->ntfy & UCSI_ENABLE_NTFY_CONNECTOR_CHANGE)) {
 		dev_dbg(ucsi->dev, "Early connector change event\n");
 		return;
@@ -2191,6 +2211,7 @@ static void ucsi_resume_work(struct work_struct *work)
 {
 	struct ucsi *ucsi = container_of(to_delayed_work(work), struct ucsi, resume_work);
 	struct ucsi_connector *con;
+	struct ucsi_work *uwork;
 	u64 command;
 	int ret;
 
@@ -2199,6 +2220,12 @@ static void ucsi_resume_work(struct work_struct *work)
 	ret = ucsi_send_command(ucsi, command, NULL, 0);
 	if (ret < 0) {
 		if (++ucsi->resume_retries < 5) {
+			if (ret == -ETIMEDOUT && ucsi->resume_retries == 3 &&
+			    !test_bit(UCSI_SUSPENDED, &ucsi->flags)) {
+				dev_warn(ucsi->dev,
+					 "notification re-enable timed out; resetting PPM\n");
+				ucsi_reset_ppm(ucsi);
+			}
 			queue_delayed_work(system_dfl_long_wq, &ucsi->resume_work,
 					   msecs_to_jiffies(500));
 			return;
@@ -2208,7 +2235,21 @@ static void ucsi_resume_work(struct work_struct *work)
 	}
 
 	for (con = ucsi->connector; con->port; con++) {
+		/*
+		 * Replay the connector change handling on every port.  This ACKs
+		 * a change indicator whose work ucsi_suspend() cancelled and
+		 * registers a partner attached while suspended, including on a
+		 * port that had no partner before and therefore never gets an
+		 * ucsi_check_connection() task below.
+		 */
+		ucsi_connector_change(ucsi, con->num);
+
 		mutex_lock(&con->lock);
+		/* Queue the partner tasks parked by ucsi_suspend() again. */
+		if (con->wq)
+			list_for_each_entry(uwork, &con->partner_tasks, node)
+				queue_delayed_work(con->wq, &uwork->work,
+						   uwork->delay);
 		ucsi_partner_task(con, ucsi_check_connection, 1, 0);
 		mutex_unlock(&con->lock);
 	}
@@ -2216,7 +2257,10 @@ static void ucsi_resume_work(struct work_struct *work)
 
 int ucsi_suspend(struct ucsi *ucsi)
 {
+	struct ucsi_work *uwork;
 	int i;
+
+	set_bit(UCSI_SUSPENDED, &ucsi->flags);
 
 	/*
 	 * Cancel pending work so it cannot access the firmware after the ACPI
@@ -2228,8 +2272,35 @@ int ucsi_suspend(struct ucsi *ucsi)
 	if (!ucsi->connector)
 		return 0;
 
-	for (i = 0; i < ucsi->cap.num_connectors; i++)
-		cancel_work_sync(&ucsi->connector[i].work);
+	for (i = 0; i < ucsi->cap.num_connectors; i++) {
+		struct ucsi_connector *con = &ucsi->connector[i];
+
+		/*
+		 * A connector change that was queued but had not started leaves
+		 * EVENT_PENDING set without ever ACKing the change indicator.
+		 * Drop the stale bit so that the next notification can schedule
+		 * the work again; ucsi_resume_work() replays the connector change
+		 * after resume, which also sends the ACK.
+		 */
+		if (cancel_work_sync(&con->work))
+			clear_bit(EVENT_PENDING, &ucsi->flags);
+		if (!con->wq)
+			continue;
+
+		/*
+		 * Park queued partner tasks instead of running them now: dequeue
+		 * them but keep them on partner_tasks, so discovery that was
+		 * still waiting on its delay resumes after resume.  A task that
+		 * is already running parks itself in ucsi_poll_worker().
+		 */
+		mutex_lock(&con->lock);
+		list_for_each_entry(uwork, &con->partner_tasks, node)
+			cancel_delayed_work(&uwork->work);
+		mutex_unlock(&con->lock);
+
+		/* Wait for running tasks before the PPM becomes unavailable. */
+		flush_workqueue(con->wq);
+	}
 
 	return 0;
 }
@@ -2237,6 +2308,8 @@ EXPORT_SYMBOL_GPL(ucsi_suspend);
 
 int ucsi_resume(struct ucsi *ucsi)
 {
+	clear_bit(UCSI_SUSPENDED, &ucsi->flags);
+
 	if (ucsi->connector) {
 		ucsi->resume_retries = 0;
 		queue_delayed_work(system_dfl_long_wq, &ucsi->resume_work, 0);
