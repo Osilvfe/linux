@@ -180,6 +180,17 @@
 #define SC8547_VOOC_SECONDARY_CONFIG_SETTLE_MS	50
 #define SC8547_VOOC_SECONDARY_START_SETTLE_MS	500
 #define SC8547_VOOC_TX_REPORT_US	60000000LL
+/*
+ * A live VOOC/SVOOC session exchanges keepalive frames roughly every 45 ms.
+ * When the cable is unplugged while the 2:1 charge pump is switching with
+ * IBUS_UCP disabled, the pump back-drives ~2*VBAT onto VBUS, hiding the
+ * detach from PMIC/ADSP VBUS presence detection.  Exit promptly on protocol
+ * silence or sustained near-zero input current so the CP is disabled and
+ * VBUS can collapse.
+ */
+#define SC8547_VOOC_RX_SILENCE_TIMEOUT_US	3000000LL
+#define SC8547_VOOC_CP_MIN_IBUS_UA		100000
+#define SC8547_VOOC_LOW_IBUS_TIMEOUT_US		15000000LL
 #define SC8547_VOOC_SECONDARY_ENABLE_RETRY_MS	100
 #define SC8547_VOOC_SECONDARY_ENABLE_TIMEOUT_MS	5000
 #define SC8547_VOOC_SECONDARY_DISABLE_SAMPLES	20
@@ -2649,6 +2660,38 @@ static int sc8547_vooc_check_usb_source(void)
 	}
 }
 
+static bool sc8547_vooc_ibus_stalled(struct sc8547_device *sc,
+				     bool sec_enabled, int sec_ibus_ua,
+				     int pri_ibus_ua, int vbus_uv,
+				     s64 elapsed_us, s64 *low_ibus_since_us)
+{
+	int ibus_ua = sec_enabled && sec_ibus_ua >= 0 ?
+		      sec_ibus_ua : pri_ibus_ua;
+
+	if (ibus_ua < 0)
+		return false;
+
+	if (ibus_ua >= SC8547_VOOC_CP_MIN_IBUS_UA) {
+		*low_ibus_since_us = 0;
+		return false;
+	}
+
+	if (!*low_ibus_since_us) {
+		*low_ibus_since_us = elapsed_us;
+		return false;
+	}
+
+	if (elapsed_us - *low_ibus_since_us < SC8547_VOOC_LOW_IBUS_TIMEOUT_US)
+		return false;
+
+	dev_warn(sc->dev,
+		 "VOOC CP input current stalled at %d uA for %lld ms (vbus=%d); stopping session\n",
+		 ibus_ua,
+		 div_s64(elapsed_us - *low_ibus_since_us, USEC_PER_MSEC),
+		 vbus_uv);
+	return true;
+}
+
 static int sc8547_vooc_session(struct sc8547_device *sc)
 {
 	u8 saved_loose, saved_timing;
@@ -2689,6 +2732,8 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 	s64 vooc_cp_gate_due_us = 0;
 	s64 vooc_session_end_deadline_us = 0;
 	s64 vooc_cp_start_us = 0;
+	s64 last_rx_us = 0;
+	s64 low_ibus_since_us = 0;
 	unsigned int vooc_cp_reg0c = 0;
 	int vbus_uv = -ENODATA;
 	int cleanup_vbus_uv = -ENODATA;
@@ -3028,6 +3073,7 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 			rx = reg;
 			if (rx_count < U8_MAX)
 				rx_count++;
+			last_rx_us = elapsed_us;
 			if (fast_entry_sent && sc->vooc_batt_model_done &&
 			    !sc->vooc_commu_remaining &&
 			    !sc->vooc_model_remaining &&
@@ -3315,6 +3361,15 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 			elapsed_us = ktime_us_delta(ktime_get(), start);
 			continue;
 		}
+		if (vooc_cp_enabled &&
+		    elapsed_us - last_rx_us >= SC8547_VOOC_RX_SILENCE_TIMEOUT_US) {
+			dev_warn(sc->dev,
+				 "VOOC link silent for %lld ms while CP active (vbus=%d ibus=%d); stopping session\n",
+				 div_s64(elapsed_us - last_rx_us, USEC_PER_MSEC),
+				 vbus_uv, ibus_ua);
+			ret = -ENODEV;
+			break;
+		}
 		if (flags & (SC8547_VOOC_ERR_TRANS |
 				     SC8547_VOOC_TXDATA_WR_FAIL |
 				     SC8547_VOOC_NINTH_CLK_ERR)) {
@@ -3407,6 +3462,8 @@ sample_adc:
 						vooc_cp_enabled = true;
 						sc->vooc_last_cp_started = true;
 						vooc_cp_start_us = ktime_us_delta(ktime_get(), start);
+						last_rx_us = vooc_cp_start_us;
+						low_ibus_since_us = 0;
 						next_secondary_enable_us = vooc_cp_start_us;
 						secondary_enable_deadline_us = vooc_cp_start_us +
 							SC8547_VOOC_SECONDARY_ENABLE_TIMEOUT_MS * 1000LL;
@@ -3490,6 +3547,14 @@ sample_adc:
 							 "VOOC primary CP switching confirmed "
 							 "status=0x%02x after %u ms\n",
 							 cp_reg06, SC8547_VOOC_CP_START_GRACE_MS);
+					}
+					if (vooc_cp_status_confirmed &&
+					    sc8547_vooc_ibus_stalled(sc, secondary_state.enabled,
+								     secondary_total_ibus_ua,
+								     ibus_ua, vbus_uv, elapsed_us,
+								     &low_ibus_since_us)) {
+						ret = -ENODEV;
+						break;
 					}
 					if (vooc_cp_status_confirmed &&
 					    secondary_state.valid &&
@@ -3769,6 +3834,8 @@ out_cleanup:
 	}
 	if (usb_psy)
 		power_supply_put(usb_psy);
+	if (sc->psy)
+		power_supply_changed(sc->psy);
 
 	/* A response may have changed the adapter voltage before the PHY reset.
 	 * Keep this safety check, but do not replace the last in-session sample
@@ -4128,6 +4195,13 @@ static void sc8547_vooc_retry_workfn(struct work_struct *work)
 		}
 		dev_info(sc->dev,
 			 "VOOC session reached terminal threshold; normal charging resumed\n");
+	} else if (ret == -ENODEV &&
+		   qcom_battmgr_caihong_source_present() == 0) {
+		dev_info(sc->dev,
+			 "VOOC session ended: source absent after cleanup\n");
+		WRITE_ONCE(sc->vooc_auto_retry, false);
+		sc->vooc_auto_retry_count = 0;
+		sc->vooc_recovery_retry_count = 0;
 	} else if (sc->vooc_auto_retry_count + 1 < retry_max &&
 			   sc->vooc_last_vbus_uv <= SC8547_VOOC_MAX_VBUS_UV) {
 		sc->vooc_auto_retry_count++;
@@ -4174,6 +4248,9 @@ static void sc8547_vooc_retry_workfn(struct work_struct *work)
 		!sc->vooc_cleanup_failed);
 	mutex_unlock(&sc->lock);
 	atomic_set(&sc->vooc_retry_running, 0);
+	if (ret == -ENODEV)
+		mod_delayed_work(system_dfl_wq, &sc->vooc_cable_work,
+				 msecs_to_jiffies(SC8547_VOOC_CABLE_DEBOUNCE_MS));
 }
 
 static void sc8547_vooc_cable_workfn(struct work_struct *work)
