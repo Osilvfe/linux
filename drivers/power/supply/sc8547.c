@@ -13,6 +13,7 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -20,6 +21,8 @@
 #include <linux/notifier.h>
 #include <linux/pm.h>
 #include <linux/pm_qos.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/random.h>
@@ -99,7 +102,11 @@
 					 SC8547_VBUS_OVP_STAT | \
 					 SC8547_IBUS_OCP_STAT)
 
+#define SC8547_REG_INT_FLAG		0x0f
 #define SC8547_REG_INT_MASK		0x10
+#define SC8547_INT_MASK_ALL		0xff
+#define SC8547_INT_MASK_ADAPTER_INSERT_ONLY \
+					((u8)~SC8547_ADAPTER_INSERT_STAT)
 
 #define SC8547_REG_ADC_CTRL		0x11
 #define SC8547_ADC_EN			BIT(7)
@@ -444,6 +451,18 @@ struct sc8547_device {
 	unsigned int vooc_recovery_retry_count;
 	bool vooc_resume_retry;
 	bool suspended;
+	/*
+	 * Set while suspend owns the cable watcher: vooc_cable_work is disabled
+	 * (disable_delayed_work_sync()) from sc8547_suspend() until resume or a
+	 * suspend abort has torn the wake configuration down again, so the
+	 * notifier and the retry worker cannot re-queue it in between.
+	 */
+	bool cable_work_disabled;
+	int irq;
+	bool wake_irq_armed;
+	bool suspend_irq_masked;
+	u8 saved_suspend_reg10;
+	u8 saved_suspend_reg30;
 	bool vooc_cable_online;
 	bool vooc_cable_state_known;
 	bool vooc_source_blocked;
@@ -4253,6 +4272,28 @@ static void sc8547_vooc_retry_workfn(struct work_struct *work)
 				 msecs_to_jiffies(SC8547_VOOC_CABLE_DEBOUNCE_MS));
 }
 
+static int sc8547_restore_suspend_irq_masks(struct sc8547_device *sc)
+{
+	int ret10, ret30;
+
+	if (!sc->suspend_irq_masked)
+		return 0;
+
+	ret10 = regmap_write(sc->regmap, SC8547_REG_INT_MASK,
+			     sc->saved_suspend_reg10);
+	ret30 = regmap_write(sc->regmap, SC8547_REG_VOOC_INT_MASK,
+			     sc->saved_suspend_reg30);
+	if (ret10 || ret30) {
+		dev_warn(sc->dev,
+			 "failed to restore suspend IRQ masks (reg10=%d reg30=%d)\n",
+			 ret10, ret30);
+		return ret10 ?: ret30;
+	}
+
+	sc->suspend_irq_masked = false;
+	return 0;
+}
+
 static void sc8547_vooc_cable_workfn(struct work_struct *work)
 {
 	struct sc8547_device *sc = container_of(to_delayed_work(work),
@@ -4265,6 +4306,9 @@ static void sc8547_vooc_cable_workfn(struct work_struct *work)
 	int vbus_uv;
 	int present;
 	int ret;
+
+	if (sc->suspend_irq_masked)
+		sc8547_restore_suspend_irq_masks(sc);
 
 	if (sc8547_charge_is_inhibited()) {
 		WRITE_ONCE(sc->vooc_charge_inhibited, true);
@@ -5344,6 +5388,14 @@ static int sc8547_run_pps_continuous(struct sc8547_device *sc)
 	return sc8547_pps_run(sc, 0, true, true);
 }
 
+static irqreturn_t sc8547_wake_irq_handler(int irq, void *data)
+{
+	struct sc8547_device *sc = data;
+
+	pm_wakeup_event(sc->dev, 2000);
+	return IRQ_HANDLED;
+}
+
 static int sc8547_probe(struct i2c_client *client)
 {
 	struct power_supply_config psy_cfg = {};
@@ -5464,6 +5516,25 @@ static int sc8547_probe(struct i2c_client *client)
 			 "silicon variant does not support charge-pump control\n");
 
 	if (sc->vooc_capable) {
+		if (client->irq > 0) {
+			ret = devm_request_irq(&client->dev, client->irq,
+					       sc8547_wake_irq_handler,
+					       IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
+					       dev_name(&client->dev), sc);
+			if (ret) {
+				dev_warn(&client->dev,
+					 "failed to request wakeup IRQ %d: %d; disabling wakeup\n",
+					 client->irq, ret);
+				dev_pm_clear_wake_irq(&client->dev);
+				device_init_wakeup(&client->dev, false);
+			} else {
+				sc->irq = client->irq;
+				dev_info(&client->dev,
+					 "registered adapter-insert wakeup IRQ %d\n",
+					 sc->irq);
+			}
+		}
+
 		ret = power_supply_reg_notifier(&sc->vooc_psy_nb);
 		if (ret)
 			return dev_err_probe(&client->dev, ret,
@@ -5473,14 +5544,147 @@ static int sc8547_probe(struct i2c_client *client)
 		if (sc->vooc_auto_retry)
 			sc8547_queue_vooc_retry(sc,
 				msecs_to_jiffies(SC8547_VOOC_BOOT_SETTLE_MS));
+	} else if (device_can_wakeup(&client->dev)) {
+		dev_pm_clear_wake_irq(&client->dev);
+		device_init_wakeup(&client->dev, false);
 	}
 
 	return 0;
 }
 
+/*
+ * Re-arm the VOOC works once the suspend configuration has been rolled back:
+ * the wake IRQ is disabled, the runtime masks are restored (or the failure is
+ * recorded for the retry below) and ->suspended is clear.  Callers must not
+ * invoke it earlier; it is the only path that lifts the queueing block that
+ * sc8547_suspend() puts on the cable watcher.
+ */
+static void sc8547_resume_vooc_works(struct sc8547_device *sc,
+				     bool adapter_inserted)
+{
+	if (sc->cable_work_disabled) {
+		sc->cable_work_disabled = false;
+		enable_delayed_work(&sc->vooc_cable_work);
+	}
+
+	/*
+	 * A failed mask restore leaves suspend_irq_masked set; this queued run
+	 * retries sc8547_restore_suspend_irq_masks() at its entry.
+	 */
+	mod_delayed_work(system_dfl_wq, &sc->vooc_cable_work,
+			 msecs_to_jiffies(adapter_inserted ?
+					  SC8547_VOOC_CABLE_DEBOUNCE_MS :
+					  SC8547_VOOC_CABLE_RECHECK_MS));
+	if (!sc->vooc_resume_retry)
+		return;
+
+	sc->vooc_resume_retry = false;
+	atomic_set(&sc->policy_cancel, 0);
+	WRITE_ONCE(sc->vooc_auto_retry, true);
+	sc->vooc_auto_retry_count = 0;
+	sc->vooc_recovery_retry_count = 0;
+	sc8547_queue_vooc_retry(sc, msecs_to_jiffies(1000));
+	dev_info(sc->dev, "VOOC session retry queued after system resume\n");
+}
+
+static int sc8547_arm_suspend_wake_irq(struct sc8547_device *sc,
+				       bool *adapter_inserted)
+{
+	unsigned int reg10 = 0, reg30 = 0, reg0e_before = 0, reg0e = 0;
+	unsigned int dummy = 0;
+	bool masks_modified = false;
+	int ret;
+
+	*adapter_inserted = false;
+
+	if (!sc->suspend_irq_masked) {
+		ret = regmap_read(sc->regmap, SC8547_REG_INT_MASK, &reg10);
+		if (ret)
+			return ret;
+		ret = regmap_read(sc->regmap, SC8547_REG_VOOC_INT_MASK, &reg30);
+		if (ret)
+			return ret;
+		sc->saved_suspend_reg10 = reg10;
+		sc->saved_suspend_reg30 = reg30;
+	}
+
+	ret = regmap_read(sc->regmap, SC8547_REG_STATUS_0E, &reg0e_before);
+	if (ret)
+		return ret;
+
+	/* Mask all interrupt sources before clearing stale latched flags. */
+	ret = regmap_write(sc->regmap, SC8547_REG_VOOC_INT_MASK,
+			   SC8547_VOOC_INT_MASKED);
+	if (ret)
+		return ret;
+	masks_modified = true;
+
+	ret = regmap_write(sc->regmap, SC8547_REG_INT_MASK,
+			   SC8547_INT_MASK_ALL);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_read(sc->regmap, SC8547_REG_INT_FLAG, &dummy);
+	if (ret)
+		goto err_restore;
+	ret = regmap_read(sc->regmap, SC8547_REG_VOOC_INT_STATUS, &dummy);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_read(sc->regmap, SC8547_REG_STATUS_0E, &reg0e);
+	if (ret)
+		goto err_restore;
+
+	sc->suspend_irq_masked = true;
+	if (!device_may_wakeup(sc->dev))
+		return 0;
+
+	if (reg0e & SC8547_ADAPTER_INSERT_STAT) {
+		if (!(reg0e_before & SC8547_ADAPTER_INSERT_STAT)) {
+			*adapter_inserted = true;
+			ret = -EBUSY;
+			goto err_restore;
+		}
+		return 0;
+	}
+
+	ret = regmap_write(sc->regmap, SC8547_REG_INT_MASK,
+			   SC8547_INT_MASK_ADAPTER_INSERT_ONLY);
+	if (ret)
+		goto err_restore;
+
+	sc->wake_irq_armed = true;
+	enable_irq(sc->irq);
+
+	/* Close the race where insertion occurred before enable_irq(). */
+	ret = regmap_read(sc->regmap, SC8547_REG_STATUS_0E, &reg0e);
+	if (ret)
+		goto err_disable_irq;
+	if (reg0e & SC8547_ADAPTER_INSERT_STAT) {
+		*adapter_inserted = true;
+		ret = -EBUSY;
+		goto err_disable_irq;
+	}
+
+	dev_info(sc->dev, "armed adapter-insert wakeup on IRQ %d\n", sc->irq);
+	return 0;
+
+err_disable_irq:
+	disable_irq(sc->irq);
+	sc->wake_irq_armed = false;
+err_restore:
+	if (masks_modified) {
+		sc->suspend_irq_masked = true;
+		sc8547_restore_suspend_irq_masks(sc);
+	}
+	return ret;
+}
+
 static int sc8547_suspend(struct device *dev)
 {
 	struct sc8547_device *sc = dev_get_drvdata(dev);
+	bool adapter_inserted = false;
+	int ret;
 
 	if (!sc)
 		return 0;
@@ -5495,10 +5699,42 @@ static int sc8547_suspend(struct device *dev)
 		READ_ONCE(sc->vooc_auto_retry);
 	WRITE_ONCE(sc->vooc_auto_retry, false);
 	sc8547_cancel_policy(sc, "system suspend");
-	cancel_delayed_work_sync(&sc->vooc_cable_work);
+	/*
+	 * Cancel the cable watcher and keep it cancelled for the whole suspend:
+	 * sc8547_vooc_retry_workfn() re-queues it on -ENODEV and the power-supply
+	 * notifier on every battmgr event, so a plain cancel can be undone right
+	 * after it returns.  A run started while the wake IRQ is already armed
+	 * would write the runtime values back to REG 0x10/0x30 and dismiss the
+	 * adapter-insert wakeup.  Disabling the work makes both queue attempts
+	 * fail until sc8547_resume_vooc_works() enables it again, so the worker
+	 * cannot touch the registers in that window at all.
+	 */
+	sc->cable_work_disabled = true;
+	disable_delayed_work_sync(&sc->vooc_cable_work);
 	cancel_delayed_work_sync(&sc->vooc_retry_work);
 	if (sc->vooc_resume_retry)
 		dev_info(sc->dev, "VOOC session stopped for system suspend\n");
+
+	if (sc->irq > 0) {
+		ret = sc8547_arm_suspend_wake_irq(sc, &adapter_inserted);
+		if (ret) {
+			if (adapter_inserted) {
+				dev_info(sc->dev,
+					 "adapter inserted while arming wakeup; aborting suspend\n");
+				pm_wakeup_event(sc->dev, 2000);
+				power_supply_changed(sc->psy);
+			} else {
+				dev_warn(sc->dev,
+					 "failed to configure adapter-insert wakeup: %d\n",
+					 ret);
+			}
+			mutex_lock(&sc->psy_lock);
+			sc->suspended = false;
+			mutex_unlock(&sc->psy_lock);
+			sc8547_resume_vooc_works(sc, adapter_inserted);
+			return ret;
+		}
+	}
 
 	return 0;
 }
@@ -5506,28 +5742,67 @@ static int sc8547_suspend(struct device *dev)
 static int sc8547_resume(struct device *dev)
 {
 	struct sc8547_device *sc = dev_get_drvdata(dev);
+	unsigned int int_flag = 0, reg0e = 0;
+	bool adapter_inserted = false;
+	int ret_flag, ret_0e;
 
 	if (!sc)
 		return 0;
 
+	if (!sc->vooc_capable) {
+		mutex_lock(&sc->psy_lock);
+		sc->suspended = false;
+		mutex_unlock(&sc->psy_lock);
+		return 0;
+	}
+
+	/*
+	 * Keep ->suspended set and the cable watcher disabled until the wake IRQ
+	 * is off and the runtime masks are back, so neither the worker nor the
+	 * notifier can run against the suspend configuration while it is being
+	 * taken down.
+	 */
+	if (sc->wake_irq_armed) {
+		disable_irq(sc->irq);
+		sc->wake_irq_armed = false;
+	}
+
+	if (sc->suspend_irq_masked) {
+		ret_flag = regmap_read(sc->regmap, SC8547_REG_INT_FLAG,
+				       &int_flag);
+		if (ret_flag)
+			dev_warn(sc->dev,
+				 "failed to read INT_FLAG on resume: %d\n",
+				 ret_flag);
+
+		ret_0e = regmap_read(sc->regmap, SC8547_REG_STATUS_0E, &reg0e);
+		if (ret_0e)
+			dev_warn(sc->dev,
+				 "failed to read STATUS_0E on resume: %d\n",
+				 ret_0e);
+
+		/*
+		 * On failure suspend_irq_masked stays set and the saved masks
+		 * are kept for the retry that sc8547_resume_vooc_works()
+		 * queues below.
+		 */
+		sc8547_restore_suspend_irq_masks(sc);
+		adapter_inserted =
+			(!ret_flag && (int_flag & SC8547_ADAPTER_INSERT_STAT)) ||
+			(!ret_0e && (reg0e & SC8547_ADAPTER_INSERT_STAT));
+		if (adapter_inserted) {
+			dev_info(sc->dev,
+				 "VOOC adapter insert detected on resume (flag=0x%02x status=0x%02x)\n",
+				 int_flag, reg0e);
+			power_supply_changed(sc->psy);
+		}
+	}
+
 	mutex_lock(&sc->psy_lock);
 	sc->suspended = false;
 	mutex_unlock(&sc->psy_lock);
-	if (!sc->vooc_capable)
-		return 0;
-	mod_delayed_work(system_dfl_wq, &sc->vooc_cable_work,
-			 msecs_to_jiffies(SC8547_VOOC_CABLE_RECHECK_MS));
-	if (!sc->vooc_resume_retry)
-		return 0;
 
-	sc->vooc_resume_retry = false;
-	atomic_set(&sc->policy_cancel, 0);
-	WRITE_ONCE(sc->vooc_auto_retry, true);
-	sc->vooc_auto_retry_count = 0;
-	sc->vooc_recovery_retry_count = 0;
-	sc8547_queue_vooc_retry(sc, msecs_to_jiffies(1000));
-	dev_info(sc->dev, "VOOC session retry queued after system resume\n");
-
+	sc8547_resume_vooc_works(sc, adapter_inserted);
 	return 0;
 }
 
