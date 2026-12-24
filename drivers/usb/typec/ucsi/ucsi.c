@@ -305,7 +305,7 @@ static void ucsi_poll_worker(struct work_struct *work)
 
 	mutex_lock(&con->lock);
 
-	if (!con->partner) {
+	if (!con->partner || test_bit(UCSI_SUSPENDED, &con->ucsi->flags)) {
 		list_del(&uwork->node);
 		mutex_unlock(&con->lock);
 		kfree(uwork);
@@ -314,7 +314,8 @@ static void ucsi_poll_worker(struct work_struct *work)
 
 	ret = uwork->cb(con);
 
-	if (uwork->count-- && (ret == -EBUSY || ret == -ETIMEDOUT)) {
+	if (!test_bit(UCSI_SUSPENDED, &con->ucsi->flags) &&
+	    uwork->count-- && (ret == -EBUSY || ret == -ETIMEDOUT)) {
 		queue_delayed_work(con->wq, &uwork->work, uwork->delay);
 	} else {
 		list_del(&uwork->node);
@@ -330,7 +331,7 @@ static int ucsi_partner_task(struct ucsi_connector *con,
 {
 	struct ucsi_work *uwork;
 
-	if (!con->partner)
+	if (!con->partner || test_bit(UCSI_SUSPENDED, &con->ucsi->flags))
 		return 0;
 
 	uwork = kzalloc_obj(*uwork);
@@ -1562,6 +1563,9 @@ void ucsi_connector_change(struct ucsi *ucsi, u8 num)
 {
 	struct ucsi_connector *con;
 
+	if (test_bit(UCSI_SUSPENDED, &ucsi->flags))
+		return;
+
 	if (!(ucsi->ntfy & UCSI_ENABLE_NTFY_CONNECTOR_CHANGE)) {
 		dev_dbg(ucsi->dev, "Early connector change event\n");
 		return;
@@ -2199,6 +2203,12 @@ static void ucsi_resume_work(struct work_struct *work)
 	ret = ucsi_send_command(ucsi, command, NULL, 0);
 	if (ret < 0) {
 		if (++ucsi->resume_retries < 5) {
+			if (ret == -ETIMEDOUT && ucsi->resume_retries == 3 &&
+			    !test_bit(UCSI_SUSPENDED, &ucsi->flags)) {
+				dev_warn(ucsi->dev,
+					 "notification re-enable timed out; resetting PPM\n");
+				ucsi_reset_ppm(ucsi);
+			}
 			queue_delayed_work(system_dfl_long_wq, &ucsi->resume_work,
 					   msecs_to_jiffies(500));
 			return;
@@ -2216,7 +2226,10 @@ static void ucsi_resume_work(struct work_struct *work)
 
 int ucsi_suspend(struct ucsi *ucsi)
 {
+	struct ucsi_work *uwork;
 	int i;
+
+	set_bit(UCSI_SUSPENDED, &ucsi->flags);
 
 	/*
 	 * Cancel pending work so it cannot access the firmware after the ACPI
@@ -2228,8 +2241,22 @@ int ucsi_suspend(struct ucsi *ucsi)
 	if (!ucsi->connector)
 		return 0;
 
-	for (i = 0; i < ucsi->cap.num_connectors; i++)
-		cancel_work_sync(&ucsi->connector[i].work);
+	for (i = 0; i < ucsi->cap.num_connectors; i++) {
+		struct ucsi_connector *con = &ucsi->connector[i];
+
+		cancel_work_sync(&con->work);
+		if (!con->wq)
+			continue;
+
+		mutex_lock(&con->lock);
+		list_for_each_entry(uwork, &con->partner_tasks, node) {
+			if (cancel_delayed_work(&uwork->work))
+				queue_delayed_work(con->wq, &uwork->work, 0);
+		}
+		mutex_unlock(&con->lock);
+
+		flush_workqueue(con->wq);
+	}
 
 	return 0;
 }
@@ -2237,6 +2264,8 @@ EXPORT_SYMBOL_GPL(ucsi_suspend);
 
 int ucsi_resume(struct ucsi *ucsi)
 {
+	clear_bit(UCSI_SUSPENDED, &ucsi->flags);
+
 	if (ucsi->connector) {
 		ucsi->resume_retries = 0;
 		queue_delayed_work(system_dfl_long_wq, &ucsi->resume_work, 0);
