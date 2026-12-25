@@ -13,6 +13,7 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -20,6 +21,8 @@
 #include <linux/notifier.h>
 #include <linux/pm.h>
 #include <linux/pm_qos.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/random.h>
@@ -99,7 +102,11 @@
 					 SC8547_VBUS_OVP_STAT | \
 					 SC8547_IBUS_OCP_STAT)
 
+#define SC8547_REG_INT_FLAG		0x0f
 #define SC8547_REG_INT_MASK		0x10
+#define SC8547_INT_MASK_ALL		0xff
+#define SC8547_INT_MASK_ADAPTER_INSERT_ONLY \
+					((u8)~SC8547_ADAPTER_INSERT_STAT)
 
 #define SC8547_REG_ADC_CTRL		0x11
 #define SC8547_ADC_EN			BIT(7)
@@ -180,6 +187,17 @@
 #define SC8547_VOOC_SECONDARY_CONFIG_SETTLE_MS	50
 #define SC8547_VOOC_SECONDARY_START_SETTLE_MS	500
 #define SC8547_VOOC_TX_REPORT_US	60000000LL
+/*
+ * A live VOOC/SVOOC session exchanges keepalive frames roughly every 45 ms.
+ * When the cable is unplugged while the 2:1 charge pump is switching with
+ * IBUS_UCP disabled, the pump back-drives ~2*VBAT onto VBUS, hiding the
+ * detach from PMIC/ADSP VBUS presence detection.  Exit promptly on protocol
+ * silence or sustained near-zero input current so the CP is disabled and
+ * VBUS can collapse.
+ */
+#define SC8547_VOOC_RX_SILENCE_TIMEOUT_US	3000000LL
+#define SC8547_VOOC_CP_MIN_IBUS_UA		100000
+#define SC8547_VOOC_LOW_IBUS_TIMEOUT_US		15000000LL
 #define SC8547_VOOC_SECONDARY_ENABLE_RETRY_MS	100
 #define SC8547_VOOC_SECONDARY_ENABLE_TIMEOUT_MS	5000
 #define SC8547_VOOC_SECONDARY_DISABLE_SAMPLES	20
@@ -433,6 +451,11 @@ struct sc8547_device {
 	unsigned int vooc_recovery_retry_count;
 	bool vooc_resume_retry;
 	bool suspended;
+	int irq;
+	bool wake_irq_armed;
+	bool suspend_irq_masked;
+	u8 saved_suspend_reg10;
+	u8 saved_suspend_reg30;
 	bool vooc_cable_online;
 	bool vooc_cable_state_known;
 	bool vooc_source_blocked;
@@ -2649,6 +2672,38 @@ static int sc8547_vooc_check_usb_source(void)
 	}
 }
 
+static bool sc8547_vooc_ibus_stalled(struct sc8547_device *sc,
+				     bool sec_enabled, int sec_ibus_ua,
+				     int pri_ibus_ua, int vbus_uv,
+				     s64 elapsed_us, s64 *low_ibus_since_us)
+{
+	int ibus_ua = sec_enabled && sec_ibus_ua >= 0 ?
+		      sec_ibus_ua : pri_ibus_ua;
+
+	if (ibus_ua < 0)
+		return false;
+
+	if (ibus_ua >= SC8547_VOOC_CP_MIN_IBUS_UA) {
+		*low_ibus_since_us = 0;
+		return false;
+	}
+
+	if (!*low_ibus_since_us) {
+		*low_ibus_since_us = elapsed_us;
+		return false;
+	}
+
+	if (elapsed_us - *low_ibus_since_us < SC8547_VOOC_LOW_IBUS_TIMEOUT_US)
+		return false;
+
+	dev_warn(sc->dev,
+		 "VOOC CP input current stalled at %d uA for %lld ms (vbus=%d); stopping session\n",
+		 ibus_ua,
+		 div_s64(elapsed_us - *low_ibus_since_us, USEC_PER_MSEC),
+		 vbus_uv);
+	return true;
+}
+
 static int sc8547_vooc_session(struct sc8547_device *sc)
 {
 	u8 saved_loose, saved_timing;
@@ -2689,6 +2744,8 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 	s64 vooc_cp_gate_due_us = 0;
 	s64 vooc_session_end_deadline_us = 0;
 	s64 vooc_cp_start_us = 0;
+	s64 last_rx_us = 0;
+	s64 low_ibus_since_us = 0;
 	unsigned int vooc_cp_reg0c = 0;
 	int vbus_uv = -ENODATA;
 	int cleanup_vbus_uv = -ENODATA;
@@ -3028,6 +3085,7 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 			rx = reg;
 			if (rx_count < U8_MAX)
 				rx_count++;
+			last_rx_us = elapsed_us;
 			if (fast_entry_sent && sc->vooc_batt_model_done &&
 			    !sc->vooc_commu_remaining &&
 			    !sc->vooc_model_remaining &&
@@ -3315,6 +3373,15 @@ static int sc8547_vooc_session(struct sc8547_device *sc)
 			elapsed_us = ktime_us_delta(ktime_get(), start);
 			continue;
 		}
+		if (vooc_cp_enabled &&
+		    elapsed_us - last_rx_us >= SC8547_VOOC_RX_SILENCE_TIMEOUT_US) {
+			dev_warn(sc->dev,
+				 "VOOC link silent for %lld ms while CP active (vbus=%d ibus=%d); stopping session\n",
+				 div_s64(elapsed_us - last_rx_us, USEC_PER_MSEC),
+				 vbus_uv, ibus_ua);
+			ret = -ENODEV;
+			break;
+		}
 		if (flags & (SC8547_VOOC_ERR_TRANS |
 				     SC8547_VOOC_TXDATA_WR_FAIL |
 				     SC8547_VOOC_NINTH_CLK_ERR)) {
@@ -3407,6 +3474,8 @@ sample_adc:
 						vooc_cp_enabled = true;
 						sc->vooc_last_cp_started = true;
 						vooc_cp_start_us = ktime_us_delta(ktime_get(), start);
+						last_rx_us = vooc_cp_start_us;
+						low_ibus_since_us = 0;
 						next_secondary_enable_us = vooc_cp_start_us;
 						secondary_enable_deadline_us = vooc_cp_start_us +
 							SC8547_VOOC_SECONDARY_ENABLE_TIMEOUT_MS * 1000LL;
@@ -3490,6 +3559,14 @@ sample_adc:
 							 "VOOC primary CP switching confirmed "
 							 "status=0x%02x after %u ms\n",
 							 cp_reg06, SC8547_VOOC_CP_START_GRACE_MS);
+					}
+					if (vooc_cp_status_confirmed &&
+					    sc8547_vooc_ibus_stalled(sc, secondary_state.enabled,
+								     secondary_total_ibus_ua,
+								     ibus_ua, vbus_uv, elapsed_us,
+								     &low_ibus_since_us)) {
+						ret = -ENODEV;
+						break;
 					}
 					if (vooc_cp_status_confirmed &&
 					    secondary_state.valid &&
@@ -3769,6 +3846,8 @@ out_cleanup:
 	}
 	if (usb_psy)
 		power_supply_put(usb_psy);
+	if (sc->psy)
+		power_supply_changed(sc->psy);
 
 	/* A response may have changed the adapter voltage before the PHY reset.
 	 * Keep this safety check, but do not replace the last in-session sample
@@ -4128,6 +4207,13 @@ static void sc8547_vooc_retry_workfn(struct work_struct *work)
 		}
 		dev_info(sc->dev,
 			 "VOOC session reached terminal threshold; normal charging resumed\n");
+	} else if (ret == -ENODEV &&
+		   qcom_battmgr_caihong_source_present() == 0) {
+		dev_info(sc->dev,
+			 "VOOC session ended: source absent after cleanup\n");
+		WRITE_ONCE(sc->vooc_auto_retry, false);
+		sc->vooc_auto_retry_count = 0;
+		sc->vooc_recovery_retry_count = 0;
 	} else if (sc->vooc_auto_retry_count + 1 < retry_max &&
 			   sc->vooc_last_vbus_uv <= SC8547_VOOC_MAX_VBUS_UV) {
 		sc->vooc_auto_retry_count++;
@@ -4174,6 +4260,31 @@ static void sc8547_vooc_retry_workfn(struct work_struct *work)
 		!sc->vooc_cleanup_failed);
 	mutex_unlock(&sc->lock);
 	atomic_set(&sc->vooc_retry_running, 0);
+	if (ret == -ENODEV)
+		mod_delayed_work(system_dfl_wq, &sc->vooc_cable_work,
+				 msecs_to_jiffies(SC8547_VOOC_CABLE_DEBOUNCE_MS));
+}
+
+static int sc8547_restore_suspend_irq_masks(struct sc8547_device *sc)
+{
+	int ret10, ret30;
+
+	if (!sc->suspend_irq_masked)
+		return 0;
+
+	ret10 = regmap_write(sc->regmap, SC8547_REG_INT_MASK,
+			     sc->saved_suspend_reg10);
+	ret30 = regmap_write(sc->regmap, SC8547_REG_VOOC_INT_MASK,
+			     sc->saved_suspend_reg30);
+	if (ret10 || ret30) {
+		dev_warn(sc->dev,
+			 "failed to restore suspend IRQ masks (reg10=%d reg30=%d)\n",
+			 ret10, ret30);
+		return ret10 ?: ret30;
+	}
+
+	sc->suspend_irq_masked = false;
+	return 0;
 }
 
 static void sc8547_vooc_cable_workfn(struct work_struct *work)
@@ -4188,6 +4299,9 @@ static void sc8547_vooc_cable_workfn(struct work_struct *work)
 	int vbus_uv;
 	int present;
 	int ret;
+
+	if (sc->suspend_irq_masked)
+		sc8547_restore_suspend_irq_masks(sc);
 
 	if (sc8547_charge_is_inhibited()) {
 		WRITE_ONCE(sc->vooc_charge_inhibited, true);
@@ -5267,6 +5381,14 @@ static int sc8547_run_pps_continuous(struct sc8547_device *sc)
 	return sc8547_pps_run(sc, 0, true, true);
 }
 
+static irqreturn_t sc8547_wake_irq_handler(int irq, void *data)
+{
+	struct sc8547_device *sc = data;
+
+	pm_wakeup_event(sc->dev, 2000);
+	return IRQ_HANDLED;
+}
+
 static int sc8547_probe(struct i2c_client *client)
 {
 	struct power_supply_config psy_cfg = {};
@@ -5387,6 +5509,25 @@ static int sc8547_probe(struct i2c_client *client)
 			 "silicon variant does not support charge-pump control\n");
 
 	if (sc->vooc_capable) {
+		if (client->irq > 0) {
+			ret = devm_request_irq(&client->dev, client->irq,
+					       sc8547_wake_irq_handler,
+					       IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
+					       dev_name(&client->dev), sc);
+			if (ret) {
+				dev_warn(&client->dev,
+					 "failed to request wakeup IRQ %d: %d; disabling wakeup\n",
+					 client->irq, ret);
+				dev_pm_clear_wake_irq(&client->dev);
+				device_init_wakeup(&client->dev, false);
+			} else {
+				sc->irq = client->irq;
+				dev_info(&client->dev,
+					 "registered adapter-insert wakeup IRQ %d\n",
+					 sc->irq);
+			}
+		}
+
 		ret = power_supply_reg_notifier(&sc->vooc_psy_nb);
 		if (ret)
 			return dev_err_probe(&client->dev, ret,
@@ -5396,14 +5537,131 @@ static int sc8547_probe(struct i2c_client *client)
 		if (sc->vooc_auto_retry)
 			sc8547_queue_vooc_retry(sc,
 				msecs_to_jiffies(SC8547_VOOC_BOOT_SETTLE_MS));
+	} else if (device_can_wakeup(&client->dev)) {
+		dev_pm_clear_wake_irq(&client->dev);
+		device_init_wakeup(&client->dev, false);
 	}
 
 	return 0;
 }
 
+static void sc8547_resume_vooc_works(struct sc8547_device *sc,
+				     bool adapter_inserted)
+{
+	mod_delayed_work(system_dfl_wq, &sc->vooc_cable_work,
+			 msecs_to_jiffies(adapter_inserted ?
+					  SC8547_VOOC_CABLE_DEBOUNCE_MS :
+					  SC8547_VOOC_CABLE_RECHECK_MS));
+	if (!sc->vooc_resume_retry)
+		return;
+
+	sc->vooc_resume_retry = false;
+	atomic_set(&sc->policy_cancel, 0);
+	WRITE_ONCE(sc->vooc_auto_retry, true);
+	sc->vooc_auto_retry_count = 0;
+	sc->vooc_recovery_retry_count = 0;
+	sc8547_queue_vooc_retry(sc, msecs_to_jiffies(1000));
+	dev_info(sc->dev, "VOOC session retry queued after system resume\n");
+}
+
+static int sc8547_arm_suspend_wake_irq(struct sc8547_device *sc,
+				       bool *adapter_inserted)
+{
+	unsigned int reg10 = 0, reg30 = 0, reg0e_before = 0, reg0e = 0;
+	unsigned int dummy = 0;
+	bool masks_modified = false;
+	int ret;
+
+	*adapter_inserted = false;
+
+	if (!sc->suspend_irq_masked) {
+		ret = regmap_read(sc->regmap, SC8547_REG_INT_MASK, &reg10);
+		if (ret)
+			return ret;
+		ret = regmap_read(sc->regmap, SC8547_REG_VOOC_INT_MASK, &reg30);
+		if (ret)
+			return ret;
+		sc->saved_suspend_reg10 = reg10;
+		sc->saved_suspend_reg30 = reg30;
+	}
+
+	ret = regmap_read(sc->regmap, SC8547_REG_STATUS_0E, &reg0e_before);
+	if (ret)
+		return ret;
+
+	/* Mask all interrupt sources before clearing stale latched flags. */
+	ret = regmap_write(sc->regmap, SC8547_REG_VOOC_INT_MASK,
+			   SC8547_VOOC_INT_MASKED);
+	if (ret)
+		return ret;
+	masks_modified = true;
+
+	ret = regmap_write(sc->regmap, SC8547_REG_INT_MASK,
+			   SC8547_INT_MASK_ALL);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_read(sc->regmap, SC8547_REG_INT_FLAG, &dummy);
+	if (ret)
+		goto err_restore;
+	ret = regmap_read(sc->regmap, SC8547_REG_VOOC_INT_STATUS, &dummy);
+	if (ret)
+		goto err_restore;
+
+	ret = regmap_read(sc->regmap, SC8547_REG_STATUS_0E, &reg0e);
+	if (ret)
+		goto err_restore;
+
+	sc->suspend_irq_masked = true;
+	if (!device_may_wakeup(sc->dev))
+		return 0;
+
+	if (reg0e & SC8547_ADAPTER_INSERT_STAT) {
+		if (!(reg0e_before & SC8547_ADAPTER_INSERT_STAT)) {
+			*adapter_inserted = true;
+			ret = -EBUSY;
+			goto err_restore;
+		}
+		return 0;
+	}
+
+	ret = regmap_write(sc->regmap, SC8547_REG_INT_MASK,
+			   SC8547_INT_MASK_ADAPTER_INSERT_ONLY);
+	if (ret)
+		goto err_restore;
+
+	sc->wake_irq_armed = true;
+	enable_irq(sc->irq);
+
+	/* Close the race where insertion occurred before enable_irq(). */
+	ret = regmap_read(sc->regmap, SC8547_REG_STATUS_0E, &reg0e);
+	if (ret)
+		goto err_disable_irq;
+	if (reg0e & SC8547_ADAPTER_INSERT_STAT) {
+		*adapter_inserted = true;
+		ret = -EBUSY;
+		goto err_disable_irq;
+	}
+
+	dev_info(sc->dev, "armed adapter-insert wakeup on IRQ %d\n", sc->irq);
+	return 0;
+
+err_disable_irq:
+	disable_irq(sc->irq);
+	sc->wake_irq_armed = false;
+err_restore:
+	if (masks_modified) {
+		sc->suspend_irq_masked = true;
+		sc8547_restore_suspend_irq_masks(sc);
+	}
+	return ret;
+}
+
 static int sc8547_suspend(struct device *dev)
 {
 	struct sc8547_device *sc = dev_get_drvdata(dev);
+	bool adapter_inserted = false;
+	int ret;
 
 	if (!sc)
 		return 0;
@@ -5423,12 +5681,36 @@ static int sc8547_suspend(struct device *dev)
 	if (sc->vooc_resume_retry)
 		dev_info(sc->dev, "VOOC session stopped for system suspend\n");
 
+	if (sc->irq > 0) {
+		ret = sc8547_arm_suspend_wake_irq(sc, &adapter_inserted);
+		if (ret) {
+			if (adapter_inserted) {
+				dev_info(sc->dev,
+					 "adapter inserted while arming wakeup; aborting suspend\n");
+				pm_wakeup_event(sc->dev, 2000);
+				power_supply_changed(sc->psy);
+			} else {
+				dev_warn(sc->dev,
+					 "failed to configure adapter-insert wakeup: %d\n",
+					 ret);
+			}
+			mutex_lock(&sc->psy_lock);
+			sc->suspended = false;
+			mutex_unlock(&sc->psy_lock);
+			sc8547_resume_vooc_works(sc, adapter_inserted);
+			return ret;
+		}
+	}
+
 	return 0;
 }
 
 static int sc8547_resume(struct device *dev)
 {
 	struct sc8547_device *sc = dev_get_drvdata(dev);
+	unsigned int int_flag = 0, reg0e = 0;
+	bool adapter_inserted = false;
+	int ret_flag, ret_0e;
 
 	if (!sc)
 		return 0;
@@ -5438,19 +5720,39 @@ static int sc8547_resume(struct device *dev)
 	mutex_unlock(&sc->psy_lock);
 	if (!sc->vooc_capable)
 		return 0;
-	mod_delayed_work(system_dfl_wq, &sc->vooc_cable_work,
-			 msecs_to_jiffies(SC8547_VOOC_CABLE_RECHECK_MS));
-	if (!sc->vooc_resume_retry)
-		return 0;
 
-	sc->vooc_resume_retry = false;
-	atomic_set(&sc->policy_cancel, 0);
-	WRITE_ONCE(sc->vooc_auto_retry, true);
-	sc->vooc_auto_retry_count = 0;
-	sc->vooc_recovery_retry_count = 0;
-	sc8547_queue_vooc_retry(sc, msecs_to_jiffies(1000));
-	dev_info(sc->dev, "VOOC session retry queued after system resume\n");
+	if (sc->wake_irq_armed) {
+		disable_irq(sc->irq);
+		sc->wake_irq_armed = false;
+	}
 
+	if (sc->suspend_irq_masked) {
+		ret_flag = regmap_read(sc->regmap, SC8547_REG_INT_FLAG,
+				       &int_flag);
+		if (ret_flag)
+			dev_warn(sc->dev,
+				 "failed to read INT_FLAG on resume: %d\n",
+				 ret_flag);
+
+		ret_0e = regmap_read(sc->regmap, SC8547_REG_STATUS_0E, &reg0e);
+		if (ret_0e)
+			dev_warn(sc->dev,
+				 "failed to read STATUS_0E on resume: %d\n",
+				 ret_0e);
+
+		sc8547_restore_suspend_irq_masks(sc);
+		adapter_inserted =
+			(!ret_flag && (int_flag & SC8547_ADAPTER_INSERT_STAT)) ||
+			(!ret_0e && (reg0e & SC8547_ADAPTER_INSERT_STAT));
+		if (adapter_inserted) {
+			dev_info(sc->dev,
+				 "VOOC adapter insert detected on resume (flag=0x%02x status=0x%02x)\n",
+				 int_flag, reg0e);
+			power_supply_changed(sc->psy);
+		}
+	}
+
+	sc8547_resume_vooc_works(sc, adapter_inserted);
 	return 0;
 }
 
