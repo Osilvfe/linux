@@ -504,6 +504,7 @@ struct ucsi {
 #define EVENT_PENDING	0
 #define COMMAND_PENDING	1
 #define ACK_PENDING	2
+#define UCSI_SUSPENDED	3
 	struct completion complete;
 
 	unsigned long quirks;
