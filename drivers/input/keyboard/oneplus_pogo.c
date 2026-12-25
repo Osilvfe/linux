@@ -167,6 +167,9 @@ struct oneplus_pogo {
 	bool attached;
 	bool touchpad_target_enabled;
 	u8 touchpad_restore_left;
+	/* Keyboard BLE address from the pogo power-on/heartbeat packets. */
+	u8 bdaddr[6];
+	bool bdaddr_valid;
 };
 
 static u16 oneplus_pogo_crc(u16 crc, const u8 *data, size_t len)
@@ -629,6 +632,16 @@ static void oneplus_pogo_presence_work(struct work_struct *work)
 	mutex_unlock(&pogo->lock);
 }
 
+static void oneplus_pogo_store_bdaddr(struct oneplus_pogo *pogo, const u8 *le)
+{
+	int i;
+
+	/* The address is carried little-endian (LSB first); store it MSB first. */
+	for (i = 0; i < 6; i++)
+		pogo->bdaddr[i] = le[5 - i];
+	pogo->bdaddr_valid = true;
+}
+
 static void oneplus_pogo_handle_frame(struct oneplus_pogo *pogo)
 {
 	const u8 *payload;
@@ -690,15 +703,18 @@ static void oneplus_pogo_handle_frame(struct oneplus_pogo *pogo)
 	case POGO_CMD_HEARTBEAT:
 		/*
 		 * Oplus power-on (sub-command 0x01) and heartbeat (0x05)
-		 * packets carry the persistent touchpad-disable state after the
-		 * keyboard identity and MAC address.
+		 * packets carry the keyboard identity, its persistent BLE
+		 * address and the touchpad-disable state.
 		 */
 		if (payload_len > 9 && payload[0] == 0x01 &&
-		    payload[1] == 0x02)
+		    payload[1] == 0x02) {
+			oneplus_pogo_store_bdaddr(pogo, &payload[3]);
 			pogo->touchpad_disabled = !!payload[9];
-		else if (payload_len > 10 && payload[0] == 0x05 &&
-			 payload[1] == 0x02)
+		} else if (payload_len > 10 && payload[0] == 0x05 &&
+			   payload[1] == 0x02) {
+			oneplus_pogo_store_bdaddr(pogo, &payload[4]);
 			pogo->touchpad_disabled = !!payload[10];
+		}
 		break;
 	case POGO_CMD_USER_GENERAL_ACK:
 		/* Touchpad-status response: sub-command, length, state. */
@@ -850,9 +866,34 @@ static ssize_t attached_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(attached);
 
+static ssize_t bdaddr_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	struct serdev_device *serdev = to_serdev_device(dev);
+	struct oneplus_pogo *pogo = serdev_device_get_drvdata(serdev);
+	u8 addr[6];
+	bool valid;
+
+	if (!pogo)
+		return -ENODEV;
+
+	mutex_lock(&pogo->lock);
+	valid = pogo->bdaddr_valid;
+	memcpy(addr, pogo->bdaddr, sizeof(addr));
+	mutex_unlock(&pogo->lock);
+
+	if (!valid)
+		return -ENODATA;
+
+	return sysfs_emit(buf, "%02x:%02x:%02x:%02x:%02x:%02x\n",
+			  addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+}
+static DEVICE_ATTR_RO(bdaddr);
+
 static struct attribute *oneplus_pogo_attrs[] = {
 	&dev_attr_attached.attr,
 	&dev_attr_touchpad_enabled.attr,
+	&dev_attr_bdaddr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(oneplus_pogo);
