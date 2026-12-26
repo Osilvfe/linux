@@ -125,6 +125,12 @@ ath12k_thermal_set_cur_throttle_state(struct thermal_cooling_device *cdev,
 	if (throttle_state > ATH12K_THERMAL_THROTTLE_MAX)
 		return -EINVAL;
 
+	guard(wiphy)(ath12k_ar_to_hw(ar)->wiphy);
+
+	if (ar->ah->state != ATH12K_HW_STATE_ON ||
+	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags))
+		return -ENETDOWN;
+
 	scoped_guard(mutex, &ar->thermal.lock) {
 		if (ar->thermal.throttle_state == throttle_state)
 			return 0;
@@ -204,7 +210,7 @@ static int ath12k_thermal_setup_radio(struct ath12k_base *ab, int i)
 	int ret;
 
 	ar = ab->pdevs[i].ar;
-	if (!ar)
+	if (!ar || ar->thermal.hwmon_dev || ar->thermal.cdev)
 		return 0;
 
 	ar->thermal.cdev =
@@ -257,18 +263,22 @@ static void ath12k_thermal_cleanup_radio(struct ath12k_base *ab, int i)
 	struct ath12k *ar;
 
 	ar = ab->pdevs[i].ar;
-	if (!ar)
+	if (!ar || (!ar->thermal.hwmon_dev && !ar->thermal.cdev))
 		return;
 
-	hwmon_device_unregister(ar->thermal.hwmon_dev);
-	ar->thermal.hwmon_dev = NULL;
+	if (ar->thermal.hwmon_dev) {
+		hwmon_device_unregister(ar->thermal.hwmon_dev);
+		ar->thermal.hwmon_dev = NULL;
+	}
 
-	scnprintf(pdev_name, sizeof(pdev_name), "cooling_device%u",
-		  ar->hw_link_id);
-	sysfs_remove_link(&ar->ah->hw->wiphy->dev.kobj, pdev_name);
+	if (ar->thermal.cdev) {
+		scnprintf(pdev_name, sizeof(pdev_name), "cooling_device%u",
+			  ar->hw_link_id);
+		sysfs_remove_link(&ar->ah->hw->wiphy->dev.kobj, pdev_name);
 
-	thermal_cooling_device_unregister(ar->thermal.cdev);
-	ar->thermal.cdev = NULL;
+		thermal_cooling_device_unregister(ar->thermal.cdev);
+		ar->thermal.cdev = NULL;
+	}
 }
 
 int ath12k_thermal_register(struct ath12k_base *ab)
