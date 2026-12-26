@@ -170,6 +170,8 @@ enum dpu_enc_rc_states {
  * @idle_timeout:		idle timeout duration in milliseconds
  * @wide_bus_en:		wide bus is enabled on this interface
  * @dsc:			drm_dsc_config pointer, for DSC-enabled encoders
+ * @dsc_configured:		true once DSC registers have been programmed for
+ *				the current video-mode enable cycle
  * @seamless_mode_switch: reprogram timing after stale flush bits are cleared
  */
 struct dpu_encoder_virt {
@@ -216,6 +218,7 @@ struct dpu_encoder_virt {
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
+	bool dsc_configured;
 
 	bool seamless_mode_switch;
 };
@@ -892,6 +895,8 @@ static void _dpu_encoder_resource_disable(struct drm_encoder *drm_enc)
 	/* disable all the irq */
 	_dpu_encoder_irq_disable(drm_enc);
 
+	dpu_enc->dsc_configured = false;
+
 	/* disable DPU core clks */
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 }
@@ -1335,6 +1340,8 @@ void dpu_encoder_virt_runtime_resume(struct drm_encoder *drm_enc)
 	if (dpu_enc->cur_master && dpu_enc->cur_master->ops.restore)
 		dpu_enc->cur_master->ops.restore(dpu_enc->cur_master);
 
+	dpu_enc->dsc_configured = false;
+
 	_dpu_encoder_virt_enable_helper(drm_enc);
 
 out:
@@ -1350,6 +1357,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+	dpu_enc->dsc_configured = false;
 
 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
 
@@ -1411,6 +1419,7 @@ static void dpu_encoder_virt_atomic_disable(struct drm_encoder *drm_enc,
 
 	mutex_lock(&dpu_enc->enc_lock);
 	dpu_enc->enabled = false;
+	dpu_enc->dsc_configured = false;
 
 	trace_dpu_enc_disable(DRMID(drm_enc));
 
@@ -2113,10 +2122,14 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 			dpu_encoder_helper_hw_reset(dpu_enc->phys_encs[i]);
 		}
+		dpu_enc->dsc_configured = false;
 	}
 
-	if (dpu_enc->dsc)
+	if (dpu_enc->dsc &&
+	    (dpu_enc->disp_info.is_cmd_mode || !dpu_enc->dsc_configured)) {
 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
+		dpu_enc->dsc_configured = true;
+	}
 }
 
 /**
