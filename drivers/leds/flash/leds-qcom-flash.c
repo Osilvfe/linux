@@ -349,7 +349,15 @@ static int set_flash_current(struct qcom_flash_led *led, u32 current_ma, enum le
 	 * IRESOLUTION and ITARGET registers accordingly.
 	 */
 	itarg_ua = (current_ma * UA_PER_MA) / led->chan_count + 1;
-	ires_ua = (mode == FLASH_MODE) ? FLASH_IRES_UA : TORCH_IRES_UA;
+	/*
+	 * On the 4-channel PM8550 flash the 5 mA step (IRESOLUTION bit set)
+	 * produces no light in torch mode, so keep using the 12.5 mA step
+	 * for both flash and torch on that hardware.
+	 */
+	if (flash_data->hw_type == QCOM_MVFLASH_4CH)
+		ires_ua = FLASH_IRES_UA;
+	else
+		ires_ua = (mode == FLASH_MODE) ? FLASH_IRES_UA : TORCH_IRES_UA;
 
 	for (i = 0; i < led->chan_count; i++) {
 		u8 itarget = 0;
@@ -372,9 +380,7 @@ static int set_flash_current(struct qcom_flash_led *led, u32 current_ma, enum le
 		} else if (flash_data->hw_type == QCOM_MVFLASH_4CH) {
 			shift = chan_id;
 			ires_mask |= FLASH_IRES_MASK_4CH << shift;
-			ires_val |= ((mode == FLASH_MODE) ?
-				(FLASH_IRES_12P5MA_VAL << shift) :
-				(FLASH_IRES_5MA_VAL_4CH << shift));
+			ires_val |= FLASH_IRES_12P5MA_VAL << shift;
 		} else {
 			dev_err(led->flash.led_cdev.dev,
 					"HW type %d is not supported\n", flash_data->hw_type);
