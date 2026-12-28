@@ -81,7 +81,7 @@ static const struct oneplus_pogo_media_map oneplus_pogo_keyboard_map[] = {
 	{ 0x6b, KEY_F4, KEY_TOUCHPAD_TOGGLE },
 	{ 0x6c, KEY_F4, KEY_TOUCHPAD_TOGGLE },
 	{ 0x46, KEY_F5, KEY_SYSRQ },
-	{ 0x73, KEY_F6, KEY_SCREENLOCK },
+	{ 0x73, KEY_F6, KEY_SLEEP },
 	{ POGO_SEARCH_USAGE, KEY_FN },
 };
 
