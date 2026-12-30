@@ -16,7 +16,7 @@ static const struct mt_oneplus_key mt_oneplus_keys[] = {
 	{ HID_UP_KEYBOARD | 0x006b, KEY_F4, KEY_TOUCHPAD_TOGGLE },
 	{ HID_UP_KEYBOARD | 0x006c, KEY_F4, KEY_TOUCHPAD_TOGGLE },
 	{ HID_UP_KEYBOARD | 0x0046, KEY_F5, KEY_SYSRQ },
-	{ HID_UP_KEYBOARD | 0x0073, KEY_F6, KEY_SCREENLOCK },
+	{ HID_UP_KEYBOARD | 0x0073, KEY_F6, KEY_SLEEP },
 	{ HID_UP_CONSUMER | 0x00b6, KEY_F7, KEY_PREVIOUSSONG },
 	{ HID_UP_CONSUMER | 0x00cd, KEY_F8, KEY_PLAYPAUSE },
 	{ HID_UP_CONSUMER | 0x00b5, KEY_F9, KEY_NEXTSONG },
@@ -42,10 +42,28 @@ static u16 mt_oneplus_keycode(struct mt_oneplus *state,
 	return key->plain;
 }
 
+#define MT_ONEPLUS_KEYBOARD_NAME	"OnePlus Pad Pro Keyboard"
+
 static bool mt_oneplus_match(const struct hid_device *hdev)
 {
-	return hdev->bus == BUS_BLUETOOTH && hdev->vendor == 0x22d9 &&
-		hdev->product == 0x3869;
+	if (hdev->bus != BUS_BLUETOOTH)
+		return false;
+
+	if (hdev->vendor == 0x22d9 && hdev->product == 0x3869)
+		return true;
+
+	/*
+	 * BlueZ creates the HOG uHID device as soon as the Report Map is
+	 * known, which can happen before the PnP ID has been read.  The
+	 * keyboard then shows up as 0005:0000:0000.xxxx instead of
+	 * 0005:22D9:3869.xxxx.  Accept that device only when it carries a
+	 * peer Bluetooth address (BlueZ formats HOG uniq as
+	 * "xx:xx:xx:xx:xx:xx") and the keyboard's HID product name, so no
+	 * unrelated multitouch device is treated as the OnePlus keyboard.
+	 */
+	return hdev->vendor == 0 && hdev->product == 0 &&
+	       strlen(hdev->uniq) == 17 &&
+	       !strcmp(hdev->name, MT_ONEPLUS_KEYBOARD_NAME);
 }
 
 static int mt_oneplus_input_mapping(struct mt_oneplus *state,

@@ -81,7 +81,7 @@ static const struct oneplus_pogo_media_map oneplus_pogo_keyboard_map[] = {
 	{ 0x6b, KEY_F4, KEY_TOUCHPAD_TOGGLE },
 	{ 0x6c, KEY_F4, KEY_TOUCHPAD_TOGGLE },
 	{ 0x46, KEY_F5, KEY_SYSRQ },
-	{ 0x73, KEY_F6, KEY_SCREENLOCK },
+	{ 0x73, KEY_F6, KEY_SLEEP },
 	{ POGO_SEARCH_USAGE, KEY_FN },
 };
 
@@ -165,6 +165,8 @@ struct oneplus_pogo {
 	bool capslock_led;
 	bool tx_ready;
 	bool attached;
+	/* Top-row preference: false keeps plain F keys, true prefers media keys. */
+	bool media_keys;
 	bool touchpad_target_enabled;
 	u8 touchpad_restore_left;
 	/* Keyboard BLE address from the pogo power-on/heartbeat packets. */
@@ -418,13 +420,14 @@ static bool oneplus_pogo_key_present(const u8 *report, u8 usage)
 	return false;
 }
 
-static u16 oneplus_pogo_keyboard_key(u8 usage, bool fn_down)
+static u16 oneplus_pogo_keyboard_key(u8 usage, bool fn_down, bool media_keys)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(oneplus_pogo_keyboard_map); i++)
 		if (oneplus_pogo_keyboard_map[i].usage == usage) {
-			if (fn_down && oneplus_pogo_keyboard_map[i].fn_keycode)
+			if (oneplus_pogo_keyboard_map[i].fn_keycode &&
+			    (fn_down != media_keys))
 				return oneplus_pogo_keyboard_map[i].fn_keycode;
 			return oneplus_pogo_keyboard_map[i].keycode;
 		}
@@ -437,6 +440,7 @@ static void oneplus_pogo_report_keyboard(struct oneplus_pogo *pogo,
 	u8 report[8];
 	u16 keycodes[6] = { 0 };
 	bool report_changed;
+	bool touchpad_key, old_touchpad_key;
 	int i, j;
 
 	if (len < sizeof(report))
@@ -447,18 +451,20 @@ static void oneplus_pogo_report_keyboard(struct oneplus_pogo *pogo,
 	/* Compute Fn before translating any slot, including a simultaneous key. */
 	pogo->fn_down = oneplus_pogo_key_present(report, POGO_SEARCH_USAGE);
 	/* The MCU toggles its touchpad state for this usage.  Plain F4 is kept as
-	 * an F4 key, while Fn+F4 intentionally toggles the target state.  Restore
-	 * that target once after the report; repeated synchronous writes here used
-	 * to hold the UART receive lock long enough to pause pointer events.
+	 * an F4 key unless media keys are preferred, while Fn+F4 toggles the
+	 * target state.  Restore that target once after the report; repeated
+	 * synchronous writes here used to hold the UART receive lock long enough
+	 * to pause pointer events.  Only the press edge flips the target: the
+	 * release report still carries Fn and must not toggle it back.
 	 */
-	if (oneplus_pogo_key_present(report, 0x6b) !=
-		oneplus_pogo_key_present(pogo->old_keys, 0x6b) ||
-	    oneplus_pogo_key_present(report, 0x6c) !=
-		oneplus_pogo_key_present(pogo->old_keys, 0x6c)) {
-		if (pogo->fn_down)
-			pogo->touchpad_target_enabled =
-				!pogo->touchpad_target_enabled;
-	}
+	touchpad_key = oneplus_pogo_key_present(report, 0x6b) ||
+		       oneplus_pogo_key_present(report, 0x6c);
+	old_touchpad_key = oneplus_pogo_key_present(pogo->old_keys, 0x6b) ||
+			   oneplus_pogo_key_present(pogo->old_keys, 0x6c);
+	if (touchpad_key && !old_touchpad_key &&
+	    (pogo->fn_down != pogo->media_keys))
+		pogo->touchpad_target_enabled =
+			!pogo->touchpad_target_enabled;
 
 	for (i = 0; i < 8; i++)
 		input_report_key(pogo->keyboard, oneplus_pogo_keycode[224 + i],
@@ -489,7 +495,8 @@ static void oneplus_pogo_report_keyboard(struct oneplus_pogo *pogo,
 			keycodes[i - 2] = pogo->old_keycodes[j - 2];
 			continue;
 		}
-		keycodes[i - 2] = oneplus_pogo_keyboard_key(usage, pogo->fn_down);
+		keycodes[i - 2] = oneplus_pogo_keyboard_key(usage, pogo->fn_down,
+								pogo->media_keys);
 		if (keycodes[i - 2])
 			input_report_key(pogo->keyboard, keycodes[i - 2], 1);
 	}
@@ -501,13 +508,14 @@ static void oneplus_pogo_report_keyboard(struct oneplus_pogo *pogo,
 	input_sync(pogo->keyboard);
 }
 
-static u16 oneplus_pogo_media_key(u16 usage, bool fn_down)
+static u16 oneplus_pogo_media_key(u16 usage, bool fn_down, bool media_keys)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(oneplus_pogo_media_map); i++)
 		if (oneplus_pogo_media_map[i].usage == usage) {
-			if (fn_down && oneplus_pogo_media_map[i].fn_keycode)
+			if (oneplus_pogo_media_map[i].fn_keycode &&
+			    (fn_down != media_keys))
 				return oneplus_pogo_media_map[i].fn_keycode;
 			return oneplus_pogo_media_map[i].keycode;
 		}
@@ -562,7 +570,8 @@ static void oneplus_pogo_report_media(struct oneplus_pogo *pogo,
 			keycodes[i] = pogo->old_media_keycodes[j];
 			continue;
 		}
-		keycodes[i] = oneplus_pogo_media_key(usage, pogo->fn_down);
+		keycodes[i] = oneplus_pogo_media_key(usage, pogo->fn_down,
+						     pogo->media_keys);
 		if (keycodes[i] != KEY_RESERVED)
 			input_report_key(pogo->keyboard, keycodes[i], 1);
 	}
@@ -848,6 +857,47 @@ static ssize_t touchpad_enabled_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(touchpad_enabled);
 
+static ssize_t media_keys_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct serdev_device *serdev = to_serdev_device(dev);
+	struct oneplus_pogo *pogo = serdev_device_get_drvdata(serdev);
+	bool media_keys;
+
+	if (!pogo)
+		return -ENODEV;
+
+	mutex_lock(&pogo->lock);
+	media_keys = pogo->media_keys;
+	mutex_unlock(&pogo->lock);
+
+	return sysfs_emit(buf, "%d\n", media_keys);
+}
+
+static ssize_t media_keys_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct serdev_device *serdev = to_serdev_device(dev);
+	struct oneplus_pogo *pogo = serdev_device_get_drvdata(serdev);
+	bool media_keys;
+	int ret;
+
+	if (!pogo)
+		return -ENODEV;
+
+	ret = kstrtobool(buf, &media_keys);
+	if (ret)
+		return ret;
+
+	mutex_lock(&pogo->lock);
+	pogo->media_keys = media_keys;
+	mutex_unlock(&pogo->lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(media_keys);
+
 static ssize_t attached_show(struct device *dev,
 			     struct device_attribute *attr, char *buf)
 {
@@ -893,6 +943,7 @@ static DEVICE_ATTR_RO(bdaddr);
 static struct attribute *oneplus_pogo_attrs[] = {
 	&dev_attr_attached.attr,
 	&dev_attr_touchpad_enabled.attr,
+	&dev_attr_media_keys.attr,
 	&dev_attr_bdaddr.attr,
 	NULL,
 };
