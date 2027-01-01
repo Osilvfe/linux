@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 
 #define PON_REV2			0x01
 
@@ -81,6 +82,8 @@ struct pm8941_pwrkey {
 	u32 sw_debounce_time_us;
 	ktime_t sw_debounce_end_time;
 	bool last_status;
+	bool wakeup_suppress;
+	bool wakeup_pressed;
 	const struct pm8941_data *data;
 };
 
@@ -146,6 +149,52 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+static bool pm8941_pwrkey_woke_system(int irq)
+{
+#ifdef CONFIG_PM_SLEEP
+	return pm_wakeup_irq() == irq;
+#else
+	return false;
+#endif
+}
+
+/*
+ * Return true if the key event must not be reported to the input subsystem:
+ * either it is the press that woke the system from suspend, or it is the
+ * release of that press.  A release of a press that was reported before
+ * suspend is still a real event and must be delivered.
+ */
+static bool pm8941_pwrkey_swallow_wakeup(struct pm8941_pwrkey *pwrkey,
+					int irq, bool pressed)
+{
+	if (!pwrkey->wakeup_suppress)
+		return false;
+
+	if (!pm8941_pwrkey_woke_system(irq)) {
+		pwrkey->wakeup_suppress = false;
+		return false;
+	}
+
+	if (pwrkey->wakeup_pressed) {
+		pwrkey->last_status = pressed;
+		if (!pressed) {
+			pwrkey->wakeup_pressed = false;
+			pwrkey->wakeup_suppress = false;
+		}
+		return true;
+	}
+
+	if (pressed && !pwrkey->last_status) {
+		pwrkey->last_status = true;
+		pwrkey->wakeup_pressed = true;
+		return true;
+	}
+
+	pwrkey->wakeup_suppress = false;
+	/* Swallow a press and release that both happened during suspend. */
+	return !pwrkey->last_status;
+}
+
 static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
 {
 	struct pm8941_pwrkey *pwrkey = _data;
@@ -170,6 +219,9 @@ static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
 	if (pwrkey->sw_debounce_time_us && !sts)
 		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get(),
 						pwrkey->sw_debounce_time_us);
+
+	if (pm8941_pwrkey_swallow_wakeup(pwrkey, irq, sts))
+		return IRQ_HANDLED;
 
 	/*
 	 * Simulate a press event in case a release event occurred without a
@@ -224,8 +276,11 @@ static int pm8941_pwrkey_suspend(struct device *dev)
 {
 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
+	if (device_may_wakeup(dev)) {
 		enable_irq_wake(pwrkey->irq);
+		pwrkey->wakeup_suppress = true;
+		pwrkey->wakeup_pressed = false;
+	}
 
 	return 0;
 }
@@ -234,8 +289,13 @@ static int pm8941_pwrkey_resume(struct device *dev)
 {
 	struct pm8941_pwrkey *pwrkey = dev_get_drvdata(dev);
 
-	if (device_may_wakeup(dev))
+	if (device_may_wakeup(dev)) {
 		disable_irq_wake(pwrkey->irq);
+		if (!pm8941_pwrkey_woke_system(pwrkey->irq)) {
+			pwrkey->wakeup_suppress = false;
+			pwrkey->wakeup_pressed = false;
+		}
+	}
 
 	return 0;
 }
