@@ -714,7 +714,11 @@
 	sc8547_primary: charger@6f {
 		compatible = "southchip,sc8547a";
 		reg = <0x6f>;
+		interrupts-extended = <&tlmm 59 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-0 = <&sc8547_irq_default>;
+		pinctrl-names = "default";
 		southchip,role = "primary";
+		wakeup-source;
 	};
 };
 
@@ -1408,6 +1412,14 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-disable;
+		input-enable;
+	};
+
+	sc8547_irq_default: sc8547-irq-default-state {
+		pins = "gpio59";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
 		input-enable;
 	};
 
