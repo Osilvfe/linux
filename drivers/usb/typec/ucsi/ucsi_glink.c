@@ -491,31 +491,37 @@ static int pmic_glink_ucsi_suspend(struct device *dev)
 {
 	struct pmic_glink_ucsi *ucsi = dev_get_drvdata(dev);
 	unsigned long flags;
+	int ret = 0;
+
+	/*
+	 * Quiesce UCSI before stopping notify_work so any in-flight UCSI
+	 * command can still receive its completion notification and ACK.
+	 */
+	if (ucsi->ucsi_registered)
+		ret = ucsi_suspend(ucsi->ucsi);
 
 	spin_lock_irqsave(&ucsi->state_lock, flags);
 	ucsi->suspended = true;
 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
 	cancel_work_sync(&ucsi->notify_work);
-	if (!ucsi->ucsi_registered)
-		return 0;
 
-	return ucsi_suspend(ucsi->ucsi);
+	return ret;
 }
 
 static int pmic_glink_ucsi_resume(struct device *dev)
 {
 	struct pmic_glink_ucsi *ucsi = dev_get_drvdata(dev);
 	unsigned long flags;
-	int ret = 0;
 
-	if (ucsi->ucsi_registered)
-		ret = ucsi_resume(ucsi->ucsi);
-
+	/* Re-enable notifications before resume_work sends UCSI commands. */
 	spin_lock_irqsave(&ucsi->state_lock, flags);
 	ucsi->suspended = false;
 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
 
-	return ret;
+	if (!ucsi->ucsi_registered)
+		return 0;
+
+	return ucsi_resume(ucsi->ucsi);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(pmic_glink_ucsi_pm_ops,
